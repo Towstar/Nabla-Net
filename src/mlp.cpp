@@ -1,6 +1,7 @@
 #include "../include/nablanet/mlp.hpp"
 #include "../include/nablanet/objective_functions.hpp"
 #include "detail/common.hpp"
+#include "detail/execution.hpp"
 
 #include <cmath>
 #include <random>
@@ -342,6 +343,135 @@ namespace Activations {
             return sigmoid * (1.0 - sigmoid) * (1.0 - 2.0 * sigmoid);
         }
     );
+
+    const ActivationFunction SoLU = [] {
+        const auto validate_vector = [](const Values& values, const std::size_t size) {
+            if (values.empty() || values.size() != size) {
+                throw std::invalid_argument(
+                    "SoLU derivative inputs must be nonempty and have matching sizes."
+                );
+            }
+            for (const double value : values) {
+                if (!std::isfinite(value)) {
+                    throw std::invalid_argument("SoLU derivative inputs must be finite.");
+                }
+            }
+        };
+        const auto validate_result = [](const Values& result) {
+            for (const double value : result) {
+                if (!std::isfinite(value)) {
+                    throw std::overflow_error("SoLU derivative result is not finite.");
+                }
+            }
+        };
+
+        return ActivationFunction{
+            "solu",
+            [](const Values& pre_activations) {
+                Values result = stable_softmax(pre_activations);
+                for (std::size_t i = 0; i < result.size(); ++i) {
+                    result[i] *= pre_activations[i];
+                }
+                return result;
+            },
+            [validate_vector, validate_result](
+                const Values& pre_activations,
+                const Values& upstream_gradient
+            ) {
+                validate_vector(upstream_gradient, pre_activations.size());
+                const Values probabilities = stable_softmax(pre_activations);
+                if (probabilities.size() == 1) return upstream_gradient;
+
+                // The shared softmax denominator couples every input coordinate.
+                double weighted_upstream = 0.0;
+                for (std::size_t i = 0; i < probabilities.size(); ++i) {
+                    weighted_upstream +=
+                        (pre_activations[i] * probabilities[i]) * upstream_gradient[i];
+                }
+
+                Values result(pre_activations.size(), 0.0);
+                for (std::size_t i = 0; i < result.size(); ++i) {
+                    const double activation = pre_activations[i] * probabilities[i];
+                    result[i] = probabilities[i] * upstream_gradient[i] +
+                        (activation * upstream_gradient[i] -
+                         probabilities[i] * weighted_upstream);
+                }
+                validate_result(result);
+                return result;
+            },
+            [validate_vector, validate_result](
+                const Values& pre_activations,
+                const Values& pre_activation_tangent
+            ) {
+                validate_vector(pre_activation_tangent, pre_activations.size());
+                const Values probabilities = stable_softmax(pre_activations);
+                if (probabilities.size() == 1) return pre_activation_tangent;
+                const double mean_tangent = std::inner_product(
+                    probabilities.begin(), probabilities.end(),
+                    pre_activation_tangent.begin(), 0.0
+                );
+
+                Values result(pre_activations.size(), 0.0);
+                for (std::size_t i = 0; i < result.size(); ++i) {
+                    const double probability_tangent = probabilities[i] *
+                        (pre_activation_tangent[i] - mean_tangent);
+                    result[i] = probabilities[i] * pre_activation_tangent[i] +
+                        pre_activations[i] * probability_tangent;
+                }
+                validate_result(result);
+                return result;
+            },
+            [validate_vector, validate_result](
+                const Values& pre_activations,
+                const Values& pre_activation_tangent,
+                const Values& upstream_gradient,
+                const Values& upstream_gradient_tangent
+            ) {
+                const std::size_t size = pre_activations.size();
+                validate_vector(pre_activation_tangent, size);
+                validate_vector(upstream_gradient, size);
+                validate_vector(upstream_gradient_tangent, size);
+                const Values probabilities = stable_softmax(pre_activations);
+                if (size == 1) return upstream_gradient_tangent;
+                const double mean_tangent = std::inner_product(
+                    probabilities.begin(), probabilities.end(),
+                    pre_activation_tangent.begin(), 0.0
+                );
+
+                Values probability_tangent(size, 0.0);
+                Values activation_tangent(size, 0.0);
+                double weighted_upstream = 0.0;
+                double weighted_upstream_tangent = 0.0;
+                for (std::size_t i = 0; i < size; ++i) {
+                    probability_tangent[i] = probabilities[i] *
+                        (pre_activation_tangent[i] - mean_tangent);
+                    const double activation = pre_activations[i] * probabilities[i];
+                    activation_tangent[i] =
+                        probabilities[i] * pre_activation_tangent[i] +
+                        pre_activations[i] * probability_tangent[i];
+                    weighted_upstream += activation * upstream_gradient[i];
+                    weighted_upstream_tangent +=
+                        activation_tangent[i] * upstream_gradient[i] +
+                        activation * upstream_gradient_tangent[i];
+                }
+
+                // Differentiate the full pullback, including the changing upstream.
+                Values result(size, 0.0);
+                for (std::size_t i = 0; i < size; ++i) {
+                    const double activation = pre_activations[i] * probabilities[i];
+                    result[i] =
+                        probability_tangent[i] * upstream_gradient[i] +
+                        probabilities[i] * upstream_gradient_tangent[i] +
+                        (activation_tangent[i] * upstream_gradient[i] +
+                         activation * upstream_gradient_tangent[i] -
+                         (probability_tangent[i] * weighted_upstream +
+                          probabilities[i] * weighted_upstream_tangent));
+                }
+                validate_result(result);
+                return result;
+            }
+        };
+    }();
 }
 
 #pragma endregion
@@ -1086,6 +1216,16 @@ NetworkGradients batch_gradients(const MLP& network, const Dataset& batch) {
 }
 
 NetworkGradients batch_gradients(const MLP& network, const Dataset& batch, const ObjectiveFunctions& objective) {
+    return batch_gradients(network, batch, objective, BatchExecutionOptions{});
+}
+
+NetworkGradients batch_gradients(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveFunctions& objective,
+    BatchExecutionOptions execution
+) {
+    detail::validate_execution_options(execution);
     if (batch.empty()) {
         throw std::invalid_argument("Batch must not be empty.");
     }
@@ -1094,18 +1234,29 @@ NetworkGradients batch_gradients(const MLP& network, const Dataset& batch, const
 
     NetworkGradients averaged = make_zero_gradients_like(network);
 
-    for (const Sample& sample : batch) {
+    const auto evaluate = [&](const std::size_t index) {
+        const Sample& sample = batch[index];
         const ForwardCache cache = forward_pass(network, sample.input);
-        const NetworkGradients sample_gradients = backward(network, cache, sample.target, objective);
-
+        return backward(network, cache, sample.target, objective);
+    };
+    const auto accumulate = [&](const NetworkGradients& sample_gradients) {
         for (std::size_t layer_index = 0; layer_index < averaged.layers.size(); layer_index++) {
             for (std::size_t k = 0; k < averaged.layers[layer_index].weights.size(); ++k) {
                 averaged.layers[layer_index].weights[k] += sample_gradients.layers[layer_index].weights[k];
+                if (!std::isfinite(averaged.layers[layer_index].weights[k]))
+                    throw std::overflow_error("Batch gradient weight accumulation overflowed.");
             }
             for (std::size_t j = 0; j < averaged.layers[layer_index].biases.size(); ++j) {
                 averaged.layers[layer_index].biases[j] += sample_gradients.layers[layer_index].biases[j];
+                if (!std::isfinite(averaged.layers[layer_index].biases[j]))
+                    throw std::overflow_error("Batch gradient bias accumulation overflowed.");
             }
         }
+    };
+    if (detail::effective_worker_count(execution, batch.size()) <= 1) {
+        for (std::size_t i = 0; i < batch.size(); ++i) accumulate(evaluate(i));
+    } else {
+        detail::ordered_sample_results(batch.size(), execution, evaluate, accumulate);
     }
 
     for (std::size_t layer_index = 0; layer_index < averaged.layers.size(); layer_index++) {

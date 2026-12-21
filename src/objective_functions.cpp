@@ -1,11 +1,13 @@
 #include "detail/objective_functions.hpp"
 #include "detail/wolfe_analysis.hpp"
+#include "detail/execution.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace nablanet {
 
@@ -771,6 +773,67 @@ double sample_cost(const MLP& network, const ForwardCache& cache, const Values& 
     return value;
 }
 
+namespace {
+
+// Computes the sum of sample costs over a range of samples in a batch.
+// Useful for each worker having a subset of the batch to compute its loss contribution.
+double loss_sum_range(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveFunctions& objective,
+    std::size_t begin,
+    std::size_t end
+)
+{
+    if (begin > end || end > batch.size()) {
+        throw std::invalid_argument("Invalid loss range.");
+    }
+
+    double sum = 0.0;
+    for (std::size_t index = begin; index < end; ++index) {
+        const Sample& sample = batch[index];
+        const ForwardCache cache =
+            forward_pass(network, sample.input);
+        const double cost =
+            sample_cost(network, cache, sample.target, objective);
+
+        sum = sum + cost;
+    }
+    return sum;
+}
+
+// Workers only fill in their assigned slots for the costs.
+void compute_losses_range(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveFunctions& objective,
+    Values& costs,
+    std::size_t begin,
+    std::size_t end
+    ){
+    if (begin > end || end > batch.size()) {
+        throw std::invalid_argument("Invalid loss range.");
+    }
+    if (costs.size() != batch.size()) {
+        throw std::invalid_argument(
+            "Cost buffer size must match batch size."
+        );
+    }
+    for (std::size_t index = begin; index < end; ++index) {
+        const Sample& sample = batch[index];
+        const ForwardCache cache =
+            forward_pass(network, sample.input);
+
+        costs[index] = sample_cost(
+            network, cache, sample.target, objective
+        );
+    }
+}
+
+
+
+} // namespace
+
 // BCE
 double batch_loss(const MLP& network, const Dataset& batch) {
     if (batch.empty()) {
@@ -793,12 +856,58 @@ double batch_loss(const MLP& network, const Dataset& batch, const ObjectiveFunct
     if (batch.empty()) {
         throw std::invalid_argument("Batch must not be empty.");
     }
-    double sum = std::accumulate(batch.begin(), batch.end(), 0.0,
-        [&network, objective](double accumulated_cost, const Sample& sample) {
-            const ForwardCache cache = forward_pass(network, sample.input);
-            const double cost = sample_cost(network, cache, sample.target, objective);
-            return accumulated_cost + cost;
+    
+    const ObjectiveFunctions local_objective = objective;
+    const double sum = loss_sum_range(
+        network, batch, local_objective, 0, batch.size()
+    );
+
+    if (!std::isfinite(sum)) {
+        throw std::overflow_error(
+            "Objective batch loss accumulation is not finite."
+        );
+    }
+
+    const double average = sum / static_cast<double>(batch.size());
+    
+    if (!std::isfinite(average)) {
+        throw std::overflow_error(
+            "Objective batch loss average is not finite."
+        );
+    }
+
+    return average;
+}
+
+double batch_loss(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveFunctions& objective,
+    BatchExecutionOptions execution
+) {
+    detail::validate_execution_options(execution);
+    validate_objective_functions(objective);
+
+    if (batch.empty()) {
+        throw std::invalid_argument("Batch must not be empty.");
+    }
+
+    const std::size_t worker_count = detail::effective_worker_count(execution, batch.size());
+
+    if (worker_count == 1) {
+        return batch_loss(network, batch, objective);
+    }
+
+    Values costs(batch.size(), 0.0);
+    detail::parallel_sample_ranges(batch.size(), execution,
+        [&](const std::size_t begin, const std::size_t end) {
+            compute_losses_range(network, batch, objective, costs, begin, end);
         });
+
+    double sum = 0.0;
+    for (const double cost : costs) {
+        sum = sum + cost;
+    }
 
     if (!std::isfinite(sum)) {
         throw std::overflow_error(
@@ -1001,9 +1110,20 @@ double objective_loss(
     const ObjectiveConfig& config
 )
 {
+    return objective_loss(network, dataset, config, BatchExecutionOptions{});
+}
+
+double objective_loss(
+    const MLP& network,
+    const Dataset& dataset,
+    const ObjectiveConfig& config,
+    BatchExecutionOptions execution
+)
+{
+    detail::validate_execution_options(execution);
     validate_objective_config(config);
 
-    double loss_no_reg_terms = batch_loss(network, dataset, config.data_objective);
+    double loss_no_reg_terms = batch_loss(network, dataset, config.data_objective, execution);
     double reg_terms = regularization_loss(network, config);
     double total_loss = loss_no_reg_terms + reg_terms;
     if (!std::isfinite(total_loss)) {
@@ -1020,7 +1140,17 @@ NetworkGradients objective_gradients(
     const ObjectiveConfig& config
 )
 {
-    auto gradients = batch_gradients(network, dataset, config.data_objective);
+    return objective_gradients(network, dataset, config, BatchExecutionOptions{});
+}
+
+NetworkGradients objective_gradients(
+    const MLP& network,
+    const Dataset& dataset,
+    const ObjectiveConfig& config,
+    BatchExecutionOptions execution
+)
+{
+    auto gradients = batch_gradients(network, dataset, config.data_objective, execution);
     add_regularization_gradients(network, config, gradients);
     return gradients;
 }
@@ -1031,15 +1161,31 @@ NetworkGradients objective_hessian_vector_product(
     const NetworkTangent& parameter_tangent,
     const ObjectiveConfig& objective
 ){
+    return objective_hessian_vector_product(
+        network, batch, parameter_tangent, objective, BatchExecutionOptions{});
+}
+
+NetworkGradients objective_hessian_vector_product(
+    const MLP& network,
+    const Dataset& batch,
+    const NetworkTangent& parameter_tangent,
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
+) {
+    detail::validate_execution_options(execution);
     validate_objective_config(objective);
     validate_network(network);
     validate_gradients_like(network, parameter_tangent);
     if (batch.empty())
         throw std::invalid_argument("Objective HVP batch must not be empty.");
     NetworkGradients averaged_hvp = make_zero_gradients_like(network);
-    for (const Sample& sample : batch){
+    const auto evaluate = [&](const std::size_t index) {
+        const Sample& sample = batch[index];
         const ForwardCache cache = forward_pass(network, sample.input);
-        const NetworkGradients sample_hvp = loss_hessian_vector_product(network, cache, sample.target, parameter_tangent, objective.data_objective);
+        return loss_hessian_vector_product(
+            network, cache, sample.target, parameter_tangent, objective.data_objective);
+    };
+    const auto accumulate = [&](const NetworkGradients& sample_hvp) {
         for (std::size_t layer_idx = 0; layer_idx < averaged_hvp.layers.size(); layer_idx++){
             LayerGradients& averaged_layer = averaged_hvp.layers[layer_idx];
             const LayerGradients &sample_layer = sample_hvp.layers[layer_idx];
@@ -1056,6 +1202,11 @@ NetworkGradients objective_hessian_vector_product(
                 averaged_layer.biases[j] = updated;
             }
         }
+    };
+    if (detail::effective_worker_count(execution, batch.size()) <= 1) {
+        for (std::size_t i = 0; i < batch.size(); ++i) accumulate(evaluate(i));
+    } else {
+        detail::ordered_sample_results(batch.size(), execution, evaluate, accumulate);
     }
     const double batch_size = static_cast<double>(batch.size());
 

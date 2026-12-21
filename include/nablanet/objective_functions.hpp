@@ -2,6 +2,7 @@
 
 #include "mlp.hpp"
 
+#include <cstddef>
 #include <vector>
 
 namespace nablanet {
@@ -117,6 +118,21 @@ double batch_loss(
     const MLP& network,
     const Dataset& batch,
     const ObjectiveFunctions& objective
+);
+
+/// <summary>
+/// Averages a specified objective's loss within the supplied worker budget.
+/// Sample losses are summed in original sample-index order.
+/// Parallel evaluation requires activation and objective callbacks that
+/// support concurrent calls. Matching serial results also requires identical
+/// per-sample losses. The network and batch must remain unchanged during the
+/// call. A zero worker budget is rejected with std::invalid_argument.
+/// </summary>
+double batch_loss(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveFunctions& objective,
+    BatchExecutionOptions execution
 );
 
 /// <summary>
@@ -252,6 +268,14 @@ double objective_loss(
     const ObjectiveConfig& objective
 );
 
+/// Evaluates data samples on reusable workers; adds regularization once.
+double objective_loss(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
+);
+
 /// <summary>
 /// Computes data and regularization gradients for a batch.
 /// </summary>
@@ -259,6 +283,14 @@ NetworkGradients objective_gradients(
     const MLP& network,
     const Dataset& batch,
     const ObjectiveConfig& objective
+);
+
+/// Preserves original sample reduction order; adds regularization once.
+NetworkGradients objective_gradients(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
 );
 
 /// <summary>
@@ -271,6 +303,15 @@ NetworkGradients objective_hessian_vector_product(
     const Dataset& batch,
     const NetworkTangent& parameter_tangent,
     const ObjectiveConfig& objective
+);
+
+/// Preserves original sample reduction order; adds regularization once.
+NetworkGradients objective_hessian_vector_product(
+    const MLP& network,
+    const Dataset& batch,
+    const NetworkTangent& parameter_tangent,
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
 );
 
 } // namespace nablanet

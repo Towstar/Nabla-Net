@@ -85,7 +85,8 @@ WolfeEvaluation evaluate_wolfe_candidate(
     const NetworkDirection& direction,
     double step_size,
     const WolfeParameters& parameters,
-    const ObjectiveConfig& objective
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution = {}
 );
 
 LineSearchResult backtracking_wolfe_stepsize(
@@ -106,7 +107,8 @@ LineSearchResult backtracking_wolfe_stepsize(
     const NetworkGradients& current_gradient,
     const NetworkDirection& direction,
     const WolfeParameters& parameters,
-    const ObjectiveConfig& objective
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution = {}
 );
 
 TrainingStepResult take_wolfe_gradient_step(

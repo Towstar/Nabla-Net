@@ -50,6 +50,40 @@ Focused objective checks are available with:
 ctest --test-dir build -L Objectives --output-on-failure
 ```
 
+### Serial performance baseline
+
+With `NABLANET_BUILD_EXAMPLES=ON`, the `nablanet_concurrency_benchmark` target
+measures serial `batch_loss` on a fixed-seed `{16, 32, 1}` network and 8,192
+generated samples. Each sample has 16 inputs in `[-1, 1]` and one binary target.
+Before timing, it also checks that combining four equal ranges or three
+unequal ranges matches the serial batch loss within `1e-12`. These checks
+evaluate the ranges sequentially. Network construction, sample generation,
+partition checks, and three warmup calls are outside the measured region;
+only the following 20 loss calls and checksum accumulation are timed.
+
+After configuring the build as shown above, build and run on Windows with
+the Visual Studio generator:
+
+```powershell
+cmake --build build --config Release --target nablanet_concurrency_benchmark
+.\build\Release\nablanet_concurrency_benchmark.exe
+```
+
+For a single-configuration Release build:
+
+```sh
+cmake --build build --target nablanet_concurrency_benchmark
+./build/nablanet_concurrency_benchmark
+```
+
+The output includes average milliseconds per call, the batch loss, and the
+sum of the 20 timed losses. Compare later parallel versions using the same
+network, samples, compiler, build configuration, and machine. Fixed seeds
+reproduce inputs and parameters within the same toolchain; standard-library
+random distributions can differ between toolchains. Timing varies with
+system load, so the measured average is a baseline rather than a pass/fail
+threshold. The benchmark uses synthetic data and does not train the network.
+
 ## Use from CMake
 
 Install the static library to a prefix:
@@ -75,6 +109,58 @@ symbols live in `namespace nablanet`:
 
 const nablanet::MLP network = nablanet::make_mlp({2, 3, 1}, 7);
 ```
+
+## Standalone norms
+
+`<nablanet/norms.hpp>` (also included by the umbrella header) provides read-only
+norm diagnostics independently of objectives and regularizers:
+
+```cpp
+const auto l2 = nablanet::make_lp_norm(2.0);
+const double length = nablanet::vector_norm({3.0, 4.0}, l2); // 5, not 25
+const double parameters = nablanet::network_norm(network, l2); // with biases
+const double weights = nablanet::network_norm(network, l2, false);
+const auto gradients = nablanet::make_zero_gradients_like(network);
+const double gradient_length = nablanet::network_norm(gradients, l2);
+```
+
+The factory accepts any finite real `p >= 1`, including fractional values, or
+`std::numeric_limits<double>::infinity()` for the maximum absolute component.
+It computes `(sum(abs(x)^p))^(1/p)` using maximum-magnitude scaling. Empty and
+zero vectors return zero. An L2 norm is the square root of a sum of squares;
+the existing L2 regularizer uses a squared penalty. Norms do not add losses,
+gradients, proximal updates, or change optimizer/stopping behavior.
+
+`NormFunction` holds a display `name` and an `evaluate(const Values&)` callback.
+Use the helpers to validate custom evaluations. They require a nonempty name,
+a callback, and finite inputs. Negative/NaN results throw `std::invalid_argument`;
+positive infinite results throw `std::overflow_error`. Factory input errors
+also throw `std::invalid_argument`; unrepresentable norms throw
+`std::overflow_error`. Other callback exceptions propagate. Empty input returns
+zero without invoking the callback; custom callbacks must obey the norm axioms
+on nonempty inputs, which runtime validation cannot prove.
+
+For example, a caller can supply a weighted L1 norm:
+
+```cpp
+const nablanet::NormFunction weighted_l1{
+    "weighted L1", [](const nablanet::Values& values) {
+        double result = 0.0;
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            result += static_cast<double>(i + 1) * std::abs(values[i]);
+        }
+        return result;
+    }
+}; // include <cmath> for std::abs
+```
+
+`network_norm` is overloaded for `MLP` parameters and `NetworkGradients`.
+Both overloads evaluate one global vector in layer order:
+weights, then selected biases, in their stored order. Biases are included by
+default. Parameters require a valid network (including finite excluded biases);
+the gradient overload requires only finite selected components, not a reference
+network. These are entrywise vector norms, not induced matrix/operator norms.
+The existing `gradient_l2_norm` and `maximum_absolute_gradient` APIs are unchanged.
 
 ## Conan 2
 
