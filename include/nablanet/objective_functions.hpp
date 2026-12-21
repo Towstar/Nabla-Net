@@ -104,15 +104,6 @@ double sample_cost(
 );
 
 /// <summary>
-/// Controls the worker budget for batch evaluation.
-/// </summary>
-struct BatchExecutionOptions {
-    // Upper limit on workers; the implementation may use fewer.
-    // One selects serial evaluation. Zero is invalid.
-    std::size_t max_workers{1};
-};
-
-/// <summary>
 /// Averages default-objective loss across a non-empty batch.
 /// </summary>
 double batch_loss(
@@ -277,6 +268,14 @@ double objective_loss(
     const ObjectiveConfig& objective
 );
 
+/// Evaluates data samples on reusable workers; adds regularization once.
+double objective_loss(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
+);
+
 /// <summary>
 /// Computes data and regularization gradients for a batch.
 /// </summary>
@@ -284,6 +283,14 @@ NetworkGradients objective_gradients(
     const MLP& network,
     const Dataset& batch,
     const ObjectiveConfig& objective
+);
+
+/// Preserves original sample reduction order; adds regularization once.
+NetworkGradients objective_gradients(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
 );
 
 /// <summary>
@@ -296,6 +303,15 @@ NetworkGradients objective_hessian_vector_product(
     const Dataset& batch,
     const NetworkTangent& parameter_tangent,
     const ObjectiveConfig& objective
+);
+
+/// Preserves original sample reduction order; adds regularization once.
+NetworkGradients objective_hessian_vector_product(
+    const MLP& network,
+    const Dataset& batch,
+    const NetworkTangent& parameter_tangent,
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
 );
 
 } // namespace nablanet
