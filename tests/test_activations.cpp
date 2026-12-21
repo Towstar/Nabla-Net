@@ -72,6 +72,9 @@ void test_solu_forward_and_backward()
         "SoLU backward must include derivatives between different neurons");
     require_values_near(solu.backward({ 1000.0 }, { -0.7 }), { -0.7 }, 0.0,
         "Single-coordinate SoLU backward must preserve the upstream gradient");
+    const double maximum = std::numeric_limits<double>::max();
+    require_values_near(solu.backward({ maximum }, { maximum }), { maximum }, 0.0,
+        "Single-coordinate SoLU backward must avoid overflowing cancelled terms");
 
     const Values pre_activations{ -0.8, 0.0, 0.6 };
     const Values upstream{ -0.7, 0.5, 0.9 };

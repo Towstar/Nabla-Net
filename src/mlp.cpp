@@ -380,6 +380,7 @@ namespace Activations {
             ) {
                 validate_vector(upstream_gradient, pre_activations.size());
                 const Values probabilities = stable_softmax(pre_activations);
+                if (probabilities.size() == 1) return upstream_gradient;
 
                 // The shared softmax denominator couples every input coordinate.
                 double weighted_upstream = 0.0;
@@ -404,6 +405,7 @@ namespace Activations {
             ) {
                 validate_vector(pre_activation_tangent, pre_activations.size());
                 const Values probabilities = stable_softmax(pre_activations);
+                if (probabilities.size() == 1) return pre_activation_tangent;
                 const double mean_tangent = std::inner_product(
                     probabilities.begin(), probabilities.end(),
                     pre_activation_tangent.begin(), 0.0
@@ -430,6 +432,7 @@ namespace Activations {
                 validate_vector(upstream_gradient, size);
                 validate_vector(upstream_gradient_tangent, size);
                 const Values probabilities = stable_softmax(pre_activations);
+                if (size == 1) return upstream_gradient_tangent;
                 const double mean_tangent = std::inner_product(
                     probabilities.begin(), probabilities.end(),
                     pre_activation_tangent.begin(), 0.0

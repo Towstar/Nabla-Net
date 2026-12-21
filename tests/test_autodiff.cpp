@@ -4,6 +4,7 @@
 #include <cmath>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -425,6 +426,11 @@ void test_solu_activation_jvps()
         "Single-coordinate SoLU JVP must be the identity");
     require_values_near(solu.backward_jvp({ -1000.0 }, { 0.3 }, { 0.7 }, { 0.11 }),
         { 0.11 }, 0.0, "Single-coordinate SoLU must have zero second derivative");
+    const double maximum = std::numeric_limits<double>::max();
+    require_values_near(solu.jvp({ maximum }, { maximum }), { maximum }, 0.0,
+        "Single-coordinate SoLU JVP must preserve extreme finite tangents");
+    require_values_near(solu.backward_jvp({ maximum }, { maximum }, { maximum }, { maximum }),
+        { maximum }, 0.0, "Single-coordinate SoLU backward JVP must avoid cancelled overflow");
     require_values_near(solu.jvp({ 1000.0, 1000.0 }, { 0.0, 1.0 }),
         { -250.0, 250.5 }, 1e-12, "SoLU JVP must handle large pre-activations");
     require_values_near(

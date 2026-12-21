@@ -76,7 +76,7 @@ struct BatchExecutor::Impl {
             catch (...) { failure = std::current_exception(); }
             inside_batch_worker = false;
             lock.lock();
-            workers[index]->failure = failure;
+            workers[index]->failure = std::exchange(failure, nullptr);
             if (--remaining == 0) done.notify_one();
         }
     }
@@ -98,7 +98,7 @@ struct BatchExecutor::Impl {
         for (std::size_t i = 0; i < active; ++i) workers[i]->ready.notify_one();
         done.wait(lock, [&] { return remaining == 0; });
         for (std::size_t i = 0; i < active; ++i) {
-            failures[i] = std::move(workers[i]->failure);
+            failures[i] = std::exchange(workers[i]->failure, nullptr);
         }
         action = {};
         lock.unlock();
