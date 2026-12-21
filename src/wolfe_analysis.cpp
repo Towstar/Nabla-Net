@@ -1,5 +1,6 @@
 // Wolfe line-search and direction-analysis implementation.
 #include "detail/wolfe_analysis.hpp"
+#include "detail/execution.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -277,9 +278,11 @@ WolfeEvaluation evaluate_wolfe_candidate(
     const NetworkDirection& direction,
     const double step_size,
     const WolfeParameters& parameters,
-    const ObjectiveConfig& objective
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
 )
 {
+    detail::validate_execution_options(execution);
 	validate_objective_config(objective);
 	validate_wolfe_parameters(parameters);
     validate_network(current_network);
@@ -295,7 +298,7 @@ WolfeEvaluation evaluate_wolfe_candidate(
     }
 
 	auto candidate_network = make_candidate_network(current_network, direction, step_size);
-	auto candidate_loss = objective_loss(candidate_network, batch, objective);
+	auto candidate_loss = objective_loss(candidate_network, batch, objective, execution);
     bool satisfies_suff_decrease = satisfies_sufficient_decrease(
         candidate_loss,
         current_loss,
@@ -303,7 +306,7 @@ WolfeEvaluation evaluate_wolfe_candidate(
         network_vector_dot(current_gradient, direction),
         parameters.sufficient_decrease
 	);
-	auto candidate_gradient = objective_gradients(candidate_network, batch, objective);
+	auto candidate_gradient = objective_gradients(candidate_network, batch, objective, execution);
     bool satisfies_strong_curv = satisfies_strong_curvature(
         network_vector_dot(candidate_gradient, direction),
         network_vector_dot(current_gradient, direction),
@@ -355,9 +358,11 @@ LineSearchResult backtracking_wolfe_stepsize(
     const NetworkGradients& current_gradient,
     const NetworkDirection& direction,
     const WolfeParameters& parameters,
-    const ObjectiveConfig& objective
+    const ObjectiveConfig& objective,
+    BatchExecutionOptions execution
 )
 {
+    detail::validate_execution_options(execution);
     validate_network(current_network);
     validate_gradients_like(current_network, current_gradient);
     validate_gradients_like(current_network, direction);
@@ -402,7 +407,8 @@ LineSearchResult backtracking_wolfe_stepsize(
                 direction,
                 step_size,
                 parameters,
-                objective
+                objective,
+                execution
             );
 
         result.history.push_back({

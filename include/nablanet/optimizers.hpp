@@ -25,6 +25,7 @@ enum class OptimizerRequirement {
 /// <para><c>objective</c> (<c>const ObjectiveConfig</c>).</para>
 /// <para><c>current_loss</c> (<c>double</c>).</para>
 /// <para><c>current_gradient</c> (<c>NetworkGradients</c>).</para>
+/// <para><c>execution</c> (<c>BatchExecutionOptions</c>).</para>
 /// </summary>
 struct OptimizerContext {
     MLP& network;
@@ -32,6 +33,7 @@ struct OptimizerContext {
     const ObjectiveConfig& objective;
     double current_loss{};
     NetworkGradients current_gradient;
+    BatchExecutionOptions execution{};
 };
 
 class Optimizer {
@@ -311,6 +313,7 @@ enum class TrainingStopReason {
 /// <para>Shuffle (Default False) : To Shuffle Dataset or Not</para>
 /// <para>Shuffle Seed (Default 0) : Seed for Shuffling</para>
 /// <para>Record History (Default True) : T/F Whether to record history or not</para>
+/// <para>Execution: serial by default; shared by built-in objective evaluations.</para>
 /// </summary>
 struct TrainingConfig {
     BatchMode batch_mode{ BatchMode::FullBatch };
@@ -327,6 +330,8 @@ struct TrainingConfig {
     bool shuffle{ false };
     std::uint32_t shuffle_seed{ 0 };
     bool record_history{ true };
+    // Passed through all built-in optimizer, line-search, and HVP evaluations.
+    BatchExecutionOptions execution{};
 };
 
 /// <summary>

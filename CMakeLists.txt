@@ -15,6 +15,7 @@ option(NABLANET_BUILD_EXAMPLES "Build NablaNet usage examples" OFF)
 
 set(NABLANET_CORE_SOURCES
     src/common.cpp
+    src/execution.cpp
     src/mlp.cpp
     src/norms.cpp
     src/objective_functions.cpp
@@ -68,6 +69,8 @@ if(BUILD_TESTING)
     add_nablanet_test(nablanet_test_norms tests/test_norms.cpp Numerics)
     add_nablanet_test(nablanet_test_initializers tests/test_initializers.cpp Initialization)
     add_nablanet_test(nablanet_test_activations tests/test_activations.cpp Activations)
+    add_nablanet_test(nablanet_test_parallel tests/test_parallel.cpp Parallel)
+    set_tests_properties(nablanet_test_parallel PROPERTIES TIMEOUT 60)
     add_nablanet_test(nablanet_test_adamw tests/test_adamw.cpp Optimizers)
     add_nablanet_test(nablanet_test_cadamw tests/test_cadamw.cpp Optimizers)
     add_nablanet_test(nablanet_test_proximal tests/test_proximal.cpp Regularization)

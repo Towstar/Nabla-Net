@@ -59,8 +59,8 @@ TrainingReport train(
             const std::size_t count = std::min(batch_size, remaining);
             const std::size_t end = begin + count;
             const Dataset batch = make_batch(dataset, order, begin, end);
-            const double current_loss = objective_loss(network, batch, objective);
-            NetworkGradients current_gradient = objective_gradients(network, batch, objective);
+            const double current_loss = objective_loss(network, batch, objective, config.execution);
+            NetworkGradients current_gradient = objective_gradients(network, batch, objective, config.execution);
             const double current_gradient_norm = gradient_l2_norm(current_gradient);
             if (report.steps == 0)
                 report.initial_loss = current_loss;
@@ -78,7 +78,8 @@ TrainingReport train(
                 batch,
                 objective,
                 current_loss,
-                std::move(current_gradient)
+                std::move(current_gradient),
+                config.execution
             };
 
             // THE DESCENT STEP
@@ -104,7 +105,7 @@ TrainingReport train(
                     objective,
                     *step_result.effective_step_size
                 );
-                step_result.new_loss = objective_loss(network, batch, objective);
+                step_result.new_loss = objective_loss(network, batch, objective, config.execution);
             }
             validate_network(network);
             const double change = parameter_change(before_step, network);

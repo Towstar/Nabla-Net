@@ -1,5 +1,7 @@
 #pragma once
 
+#include "execution.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -13,7 +15,7 @@ using Values = std::vector<double>;
 
 // Activation scaffolding. The scalar aliases are used by the helper for
 // elementwise activations. The public activation callbacks operate on whole
-// vectors so vector-valued activations such as softmax can be added later.
+// vectors to support coupled activations such as SoLU.
 using ActivationParameter = std::optional<double>;
 
 using ScalarActivationForward = std::function<double(
@@ -104,6 +106,9 @@ namespace Activations {
     extern const ActivationFunction GELU;
     extern const ActivationFunction SiLU;
     extern const ActivationFunction Mish;
+    /// Softmax Linear Unit: z * softmax(z), normalized across the layer.
+    /// Any LayerNorm following this activation is a separate operation.
+    extern const ActivationFunction SoLU;
 }
 
 /// <summary>
@@ -530,6 +535,15 @@ NetworkGradients batch_gradients(
     const MLP& network,
     const Dataset& batch,
     const ObjectiveFunctions& objective
+);
+
+/// Evaluates samples concurrently and sums gradients in original sample order.
+/// Callbacks must support concurrent calls and the model must remain unchanged.
+NetworkGradients batch_gradients(
+    const MLP& network,
+    const Dataset& batch,
+    const ObjectiveFunctions& objective,
+    BatchExecutionOptions execution
 );
 
 /// <summary>

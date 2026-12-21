@@ -99,7 +99,8 @@ namespace
             result.new_loss = objective_loss(
                 candidate,
                 context.batch,
-                context.objective
+                context.objective,
+                context.execution
             );
 
             context.network = std::move(candidate);
@@ -209,7 +210,7 @@ namespace
             }
 
             apply_gradient(candidate, next_velocity, learning_rate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective);
+            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
             result.new_loss = new_loss;
 
             context.network = std::move(candidate);
@@ -321,7 +322,7 @@ namespace
             }
 
             validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective);
+            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
 
             if (!std::isfinite(new_loss))
                 throw std::runtime_error("AdaGrad produced a non-finite loss.");
@@ -452,7 +453,7 @@ namespace
             }
             validate_network(candidate);
 
-            const double new_loss = objective_loss(candidate, context.batch, context.objective);
+            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
             if (!std::isfinite(new_loss)) {
                 throw std::runtime_error("RMSProp produced a non-finite loss.");
             }
@@ -571,7 +572,7 @@ namespace
                 }
             }
             validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective);
+            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
             if (!std::isfinite(new_loss)) {
                 throw std::runtime_error("Adam produced a non-finite loss.");
             }
@@ -706,7 +707,7 @@ namespace
                 }
             }
             validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective);
+            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
             if (!std::isfinite(new_loss)) {
                 throw std::runtime_error("AdamW produced a non-finite loss.");
             }
@@ -899,7 +900,7 @@ namespace
                 }
             }
             validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective);
+            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
             if (!std::isfinite(new_loss)) {
                 throw std::runtime_error("AdamW produced a non-finite loss.");
             }
@@ -1100,7 +1101,8 @@ namespace
                     context.network,
                     context.batch,
                     direction,
-                    context.objective
+                    context.objective,
+                    context.execution
                 );
                 add_scaled(system_direction, direction, options_.damping);
 
@@ -1139,7 +1141,8 @@ namespace
                 context.current_gradient,
                 solution,
                 options_.line_search,
-                context.objective
+                context.objective,
+                context.execution
             );
             if (result.line_search.status == LineSearchStatus::Failed) {
                 return result;
@@ -1222,7 +1225,8 @@ namespace
                 context.current_gradient,
                 direction,
                 options_.line_search,
-                context.objective
+                context.objective,
+                context.execution
             );
             const bool strong_wolfe =
                 result.line_search.status == LineSearchStatus::StrongWolfeSatisfied;
@@ -1679,6 +1683,8 @@ void validate_optimizer_spec(const OptimizerSpec& optimizer)
 
 void validate_training_config(const TrainingConfig& config)
 {
+    if (config.execution.max_workers == 0)
+        throw std::invalid_argument("Worker budget must be greater than zero.");
     switch (config.batch_mode) {
     case BatchMode::FullBatch:
         if (config.batch_size != 0) {

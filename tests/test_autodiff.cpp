@@ -28,7 +28,8 @@ void require_near(
     const std::string& message
 )
 {
-    if (std::abs(actual - expected) > tolerance) {
+    if (!std::isfinite(actual) || !std::isfinite(expected) ||
+        std::abs(actual - expected) > tolerance) {
         throw std::runtime_error(
             message + ": expected " + std::to_string(expected) +
             ", got " + std::to_string(actual)
@@ -391,6 +392,96 @@ void test_activation_jvps()
     );
 }
 
+void test_solu_activation_jvps()
+{
+    const ActivationFunction& solu = Activations::SoLU;
+    require(static_cast<bool>(solu.jvp) && static_cast<bool>(solu.backward_jvp),
+        "SoLU must supply both JVP callbacks");
+    const Values tangent{ 0.3, -0.4, 0.2 };
+    const Values upstream{ -0.7, 0.5, 0.9 };
+    const Values upstream_tangent{ 0.11, -0.25, 0.08 };
+    const Values zeros(3, 0.0);
+    for (const Values& pre_activations : {
+             Values{ -0.8, 0.0, 0.6 }, Values{ 1.0, 1.0, 1.0 }, zeros }) {
+        require_values_near(solu.jvp(pre_activations, tangent),
+            central_difference_activation_forward(solu, pre_activations, tangent),
+            1e-9, "SoLU JVP must match finite differences of forward");
+        for (const Values& upstream_direction : { upstream_tangent, zeros }) {
+            require_values_near(
+                solu.backward_jvp(pre_activations, tangent, upstream, upstream_direction),
+                central_difference_activation_pullback(
+                    solu, pre_activations, tangent, upstream, upstream_direction),
+                1e-9, "SoLU backward JVP must differentiate the coupled pullback");
+        }
+        require_values_near(
+            solu.backward_jvp(pre_activations, zeros, upstream, upstream_tangent),
+            central_difference_activation_pullback(
+                solu, pre_activations, zeros, upstream, upstream_tangent),
+            1e-9, "SoLU backward JVP must include the upstream-gradient tangent");
+    }
+    require_values_near(solu.jvp({ 1.0, 1.0 }, { 0.0, 1.0 }),
+        { -0.25, 0.75 }, 1e-15, "SoLU JVP must couple different neurons");
+    require_values_near(solu.jvp({ -1000.0 }, { 0.3 }), { 0.3 }, 0.0,
+        "Single-coordinate SoLU JVP must be the identity");
+    require_values_near(solu.backward_jvp({ -1000.0 }, { 0.3 }, { 0.7 }, { 0.11 }),
+        { 0.11 }, 0.0, "Single-coordinate SoLU must have zero second derivative");
+    require_values_near(solu.jvp({ 1000.0, 1000.0 }, { 0.0, 1.0 }),
+        { -250.0, 250.5 }, 1e-12, "SoLU JVP must handle large pre-activations");
+    require_values_near(
+        solu.backward_jvp({ 1000.0, 1000.0 }, { 1.0, -1.0 }, { 1.0, 0.0 }, { 0.0, 0.0 }),
+        { 0.75, -0.25 }, 1e-12,
+        "SoLU backward JVP must handle large pre-activations");
+}
+
+void test_solu_network_autodiff()
+{
+    const Values input{ 0.35, -0.42 };
+    const Values target{ 0.2, 0.85 };
+    const Dataset batch{ { input, target } };
+    const ObjectiveFunctions objective = make_mean_squared_error_objective();
+    for (const ActivationFunction& output_activation : {
+             Activations::Linear, Activations::SoLU }) {
+        MLP network = make_autodiff_network(output_activation);
+        network.layer_activations[0] = Activations::SoLU;
+        const NetworkTangent direction = make_autodiff_tangent(network);
+        const ForwardCache cache = forward_pass(network, input);
+        const ForwardTangent tangent = forward_jvp(network, cache, direction);
+        const MLP plus_network = perturb_network(network, direction, finite_difference_step);
+        const MLP minus_network = perturb_network(network, direction, -finite_difference_step);
+        const Values plus_output = forward_pass(plus_network, input).activations.back();
+        const Values minus_output = forward_pass(minus_network, input).activations.back();
+        Values numerical_tangent(plus_output.size(), 0.0);
+        for (std::size_t i = 0; i < numerical_tangent.size(); ++i) {
+            numerical_tangent[i] = (plus_output[i] - minus_output[i]) /
+                (2.0 * finite_difference_step);
+        }
+        require_values_near(tangent.activations.back(), numerical_tangent, 1e-9,
+            "Network JVP through SoLU must match finite differences");
+
+        const NetworkGradients gradients = backward(network, cache, target, objective);
+        double directional_gradient = 0.0;
+        for (std::size_t layer = 0; layer < gradients.layers.size(); ++layer) {
+            for (std::size_t i = 0; i < gradients.layers[layer].weights.size(); ++i) {
+                directional_gradient +=
+                    gradients.layers[layer].weights[i] * direction.layers[layer].weights[i];
+            }
+            for (std::size_t i = 0; i < gradients.layers[layer].biases.size(); ++i) {
+                directional_gradient +=
+                    gradients.layers[layer].biases[i] * direction.layers[layer].biases[i];
+            }
+        }
+        const double numerical_gradient =
+            (batch_loss(plus_network, batch, objective) -
+             batch_loss(minus_network, batch, objective)) / (2.0 * finite_difference_step);
+        require_near(directional_gradient, numerical_gradient, 1e-9,
+            "Network backward through SoLU must match finite differences of loss");
+        require_gradients_near(
+            loss_hessian_vector_product(network, cache, target, direction, objective),
+            central_difference_sample_gradient(network, direction, input, target, objective),
+            1e-9, "Network loss HVP through SoLU must match finite differences of backward");
+    }
+}
+
 void test_objective_loss_hvps()
 {
     const Values logits{ 0.3, -0.7 };
@@ -693,6 +784,8 @@ int main()
     try {
         static_assert(std::is_same_v<NetworkTangent, NetworkGradients>);
         test_activation_jvps();
+        test_solu_activation_jvps();
+        test_solu_network_autodiff();
         test_objective_loss_hvps();
         test_network_forward_jvp();
         test_sample_loss_hvps();
