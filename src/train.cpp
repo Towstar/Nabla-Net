@@ -1,6 +1,7 @@
 #include "detail/train.hpp"
 
 #include "detail/objective_functions.hpp"
+#include "detail/validation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -153,6 +154,25 @@ TrainingReport train(
     );
 }
 
+void detail::validate_optimizer_objective(const ObjectiveConfig& objective,
+                                          const OptimizerTraits& traits, bool supports_proximal) {
+    validate_objective_config(objective);
+    if (traits.requires_curvature_products && !objective.data_objective.sample_loss_hessian_vector_product) {
+        throw std::invalid_argument("The optimizer requires an objective loss HVP callback.");
+    }
+    for (const auto& term : objective.regularizers) {
+        if (term.proximal && !supports_proximal) {
+            throw std::invalid_argument("The selected optimizer does not support proximal regularization.");
+        }
+        if (traits.requires_smooth_regularizers && !term.smooth) {
+            throw std::invalid_argument("The optimizer requires smooth regularizers.");
+        }
+        if (traits.requires_curvature_products && !term.add_hessian_vector_product) {
+            throw std::invalid_argument("The optimizer requires an HVP callback for every regularizer.");
+        }
+    }
+}
+
 void validate_training_inputs(
     const MLP& network,
     const Dataset& dataset,
@@ -163,16 +183,8 @@ void validate_training_inputs(
     validate_network(network);
     validate_optimizer_spec(optimizer);
     validate_training_config(config);
-    validate_objective_config(objective);
-
-    if (dataset.empty())
-        throw std::invalid_argument("Dataset cannot be empty.");
-
-    if (has_proximal_regularizer(objective) && !optimizer.supports_proximal) {
-        throw std::invalid_argument(
-            "The selected optimizer does not support proximal regularization."
-        );
-    }
+    detail::validate_optimizer_objective(objective, optimizer.traits, optimizer.supports_proximal);
+    detail::require_nonempty(dataset.size(), "Dataset");
 
     if ((optimizer.requirement == OptimizerRequirement::DeterministicFullBatch)
         && (config.batch_mode != BatchMode::FullBatch || config.shuffle))
@@ -233,18 +245,14 @@ double parameter_change(const MLP& before, const MLP& after) {
     validate_network(before);
     validate_network(after);
 
-    if (before.layers.size() != after.layers.size())
-        throw std::invalid_argument("networks must have matching layer counts.");
+    if (before.layer_sizes != after.layer_sizes)
+        throw std::invalid_argument("Networks must have matching parameter shapes.");
 
     double maximum_change = 0.0;
 
     for (std::size_t layer_idx = 0; layer_idx < before.layers.size(); layer_idx++) {
         const DenseLayer& before_layer = before.layers[layer_idx];
         const DenseLayer& after_layer = after.layers[layer_idx];
-
-        if (before_layer.weights.size() != after_layer.weights.size() ||
-            before_layer.biases.size() != after_layer.biases.size())
-            throw std::invalid_argument("Networks must have matching parameter shapes.");
 
         for (std::size_t idx = 0; idx < before_layer.weights.size(); idx++)
             maximum_change =

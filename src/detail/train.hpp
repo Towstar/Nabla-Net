@@ -8,6 +8,11 @@
 
 namespace nablanet {
 
+namespace detail {
+void validate_optimizer_objective(const ObjectiveConfig& objective,
+                                 const OptimizerTraits& traits, bool supports_proximal);
+}
+
 // Internal batching and validation helpers used to implement train().
 void validate_training_inputs(
     const MLP& network,

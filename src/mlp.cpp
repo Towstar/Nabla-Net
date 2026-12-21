@@ -1,14 +1,15 @@
+#include "detail/validation.hpp"
 #include "../include/nablanet/mlp.hpp"
 #include "../include/nablanet/objective_functions.hpp"
 #include "detail/common.hpp"
 #include "detail/execution.hpp"
 
 #include <cmath>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <numeric>
 #include <algorithm>
-#include <stdexcept>
 #include <utility>
 
 namespace nablanet {
@@ -48,11 +49,7 @@ ActivationFunction make_elementwise_activation(
         );
     }
 
-    if (parameter.has_value() && !std::isfinite(*parameter)) {
-        throw std::invalid_argument(
-            "Activation parameter must be finite when provided."
-        );
-    }
+    if (parameter) detail::require_finite(*parameter, "Activation parameter");
 
     ActivationFunction activation;
     activation.name = std::move(name);
@@ -60,11 +57,7 @@ ActivationFunction make_elementwise_activation(
     activation.forward = [forward, parameter](
         const Values& pre_activations
     ) {
-        if (pre_activations.empty()) {
-            throw std::invalid_argument(
-                "Activation input must not be empty."
-            );
-        }
+        detail::require_nonempty(pre_activations.size(), "Activation input");
 
         Values result;
         result.reserve(pre_activations.size());
@@ -93,17 +86,9 @@ ActivationFunction make_elementwise_activation(
         const Values& pre_activations,
         const Values& upstream_gradient
     ) {
-        if (pre_activations.empty()) {
-            throw std::invalid_argument(
-                "Activation input must not be empty."
-            );
-        }
+        detail::require_nonempty(pre_activations.size(), "Activation input");
 
-        if (pre_activations.size() != upstream_gradient.size()) {
-            throw std::invalid_argument(
-                "Activation input and upstream-gradient sizes must match."
-            );
-        }
+        detail::require_size(upstream_gradient.size(), pre_activations.size(), "Upstream gradient");
 
         Values result(pre_activations.size(), 0.0);
 
@@ -151,10 +136,8 @@ ActivationFunction make_elementwise_activation(
         ActivationFunction activation = make_elementwise_activation(std::move(name), forward, derivative, parameter);
         activation.jvp = [derivative, parameter](const Values &pre_activations, const Values &pre_activation_tangent)
         {
-            if (pre_activations.empty() || pre_activations.size() != pre_activation_tangent.size())
-            {
-                throw std::invalid_argument("Activation JVP inputs must be nonempty and have matching sizes.");
-            }
+            detail::require_nonempty(pre_activations.size(), "Activation input");
+            detail::require_size(pre_activation_tangent.size(), pre_activations.size(), "Pre-activation tangent");
             Values res(pre_activations.size(), 0.0);
             for (std::size_t i = 0; i < res.size(); i++)
             {
@@ -174,12 +157,10 @@ ActivationFunction make_elementwise_activation(
         activation.backward_jvp = [derivative, second_derivative, parameter](const Values &pre_activations, const Values &pre_activation_tangent, const Values &upstream_gradient, const Values &upstream_gradient_tangent)
         {
             const std::size_t size = pre_activations.size();
-            if (size == 0 || pre_activation_tangent.size() != size || upstream_gradient.size() != size || upstream_gradient_tangent.size() != size)
-            {
-                throw std::invalid_argument(
-                    "Activation backward JVP inputs must be non-empty and have matching sizes."
-                );
-            }
+            detail::require_nonempty(size, "Activation input");
+            detail::require_size(pre_activation_tangent.size(), size, "Pre-activation tangent");
+            detail::require_size(upstream_gradient.size(), size, "Upstream gradient");
+            detail::require_size(upstream_gradient_tangent.size(), size, "Upstream gradient tangent");
             Values res(size, 0.0);
             for (std::size_t i = 0; i < size; i++)
             {
@@ -345,24 +326,12 @@ namespace Activations {
     );
 
     const ActivationFunction SoLU = [] {
-        const auto validate_vector = [](const Values& values, const std::size_t size) {
-            if (values.empty() || values.size() != size) {
-                throw std::invalid_argument(
-                    "SoLU derivative inputs must be nonempty and have matching sizes."
-                );
-            }
-            for (const double value : values) {
-                if (!std::isfinite(value)) {
-                    throw std::invalid_argument("SoLU derivative inputs must be finite.");
-                }
-            }
+        const auto validate_vector = [](const Values& values, std::size_t size) {
+            detail::require_nonempty(size, "SoLU input");
+            detail::require_vector(values, size, "SoLU derivative input");
         };
         const auto validate_result = [](const Values& result) {
-            for (const double value : result) {
-                if (!std::isfinite(value)) {
-                    throw std::overflow_error("SoLU derivative result is not finite.");
-                }
-            }
+            detail::require_finite<std::overflow_error>(result, "SoLU derivative result");
         };
 
         return ActivationFunction{
@@ -526,9 +495,10 @@ void validate_network_architecture(const std::vector<std::size_t>& layer_sizes)
         throw std::invalid_argument("Network architecture must have at least two layers.");
     }
 
-    for (const std::size_t layer_size : layer_sizes) {
-        if (layer_size == 0) {
-            throw std::invalid_argument("Layer sizes must be greater than zero.");
+    for (std::size_t i = 0; i < layer_sizes.size(); ++i) {
+        detail::require_positive_count(layer_sizes[i], "Layer width");
+        if (i > 0 && layer_sizes[i - 1] > std::numeric_limits<std::size_t>::max() / layer_sizes[i]) {
+            throw std::invalid_argument("Layer weight count exceeds the maximum representable size.");
         }
     }
 }
@@ -538,11 +508,7 @@ void validate_network(const MLP& network)
     validate_network_architecture(network.layer_sizes);
 
     if (!network.layer_activations.empty()) {
-        if (network.layer_activations.size() != network.layers.size()) {
-            throw std::invalid_argument(
-                "Activation count must match the dense-layer count."
-            );
-        }
+        detail::require_size(network.layer_activations.size(), network.layers.size(), "Layer activations");
 
         for (const ActivationFunction& activation :
             network.layer_activations) {
@@ -550,76 +516,24 @@ void validate_network(const MLP& network)
         }
     }
 
-    if (network.layers.size() + 1 != network.layer_sizes.size()) {
-        throw std::invalid_argument("Number of layers does not match network architecture.");
-    }
-
-    for (std::size_t k = 0; k < network.layers.size(); ++k) {
-        const DenseLayer& layer = network.layers[k];
-
-        if (layer.input_size != network.layer_sizes[k]) {
-            throw std::invalid_argument("Layer input size does not match network architecture.");
-        }
-
-        if (layer.output_size != network.layer_sizes[k + 1]) {
-            throw std::invalid_argument("Layer output size does not match network architecture.");
-        }
-
-        if (layer.weights.size() != layer.input_size * layer.output_size) {
-            throw std::invalid_argument("Layer weight count does not match layer shape.");
-        }
-
-        if (layer.biases.size() != layer.output_size) {
-            throw std::invalid_argument("Layer bias count does not match layer shape.");
-        }
+    detail::require_size(network.layers.size(), network.layer_sizes.size() - 1, "Network layers");
+    for (std::size_t i = 0; i < network.layers.size(); ++i) {
+        const DenseLayer& layer = network.layers[i];
+        detail::require_size(layer.input_size, network.layer_sizes[i], "Layer input");
+        detail::require_size(layer.output_size, network.layer_sizes[i + 1], "Layer output");
+        detail::require_vector(layer.weights, layer.input_size * layer.output_size, "Layer weights");
+        detail::require_vector(layer.biases, layer.output_size, "Layer biases");
     }
 }
 
-void validate_forward_inputs(const MLP& network, const ForwardCache& cache){
-    if (cache.activations.size() != network.layer_sizes.size()) {
-        throw std::invalid_argument(
-            "Forward cache activation count does not match network architecture."
-        );
+void detail::validate_forward_cache(const MLP& network, const ForwardCache& cache) {
+    require_size(cache.activations.size(), network.layer_sizes.size(), "Forward cache activations");
+    require_size(cache.pre_activations.size(), network.layers.size(), "Forward cache pre-activations");
+    for (std::size_t i = 0; i < cache.activations.size(); ++i) {
+        require_vector(cache.activations[i], network.layer_sizes[i], "Cached activation");
     }
-
-    if (cache.pre_activations.size() != network.layers.size()) {
-        throw std::invalid_argument(
-            "Forward cache pre-activation count does not match network layers."
-        );
-    }
-
-    for (std::size_t layer_index = 0; layer_index < cache.activations.size(); ++layer_index) {
-        const Values& activation = cache.activations[layer_index];
-
-        if (activation.size() != network.layer_sizes[layer_index]) {
-            throw std::invalid_argument(
-                "Forward cache activation size does not match network architecture."
-            );
-        }
-
-        for (const double value : activation) {
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Forward cache activations must be finite.");
-            }
-        }
-    }
-
-    for (std::size_t layer_index = 0;
-         layer_index < cache.pre_activations.size();
-         ++layer_index) {
-        const Values& pre_activation = cache.pre_activations[layer_index];
-
-        if (pre_activation.size() != network.layers[layer_index].output_size) {
-            throw std::invalid_argument(
-                "Forward cache pre-activation size does not match layer output size."
-            );
-        }
-
-        for (const double value : pre_activation) {
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Forward cache pre-activations must be finite.");
-            }
-        }
+    for (std::size_t i = 0; i < cache.pre_activations.size(); ++i) {
+        require_vector(cache.pre_activations[i], network.layers[i].output_size, "Cached pre-activation");
     }
 }
 
@@ -812,15 +726,7 @@ ForwardCache forward_pass(const MLP& network, const Values& input)
 {
     validate_network(network);
 
-    if (input.size() != network.layer_sizes.front()) {
-        throw std::invalid_argument("Input size does not match network input layer size.");
-    }
-
-    for (const double value : input) {
-        if (!std::isfinite(value)) {
-            throw std::invalid_argument("Input values must be finite.");
-        }
-    }
+    detail::require_vector(input, network.layer_sizes.front(), "Network input");
 
     ForwardCache cache;
     cache.activations.push_back(input);
@@ -848,19 +754,7 @@ ForwardCache forward_pass(const MLP& network, const Values& input)
 
         const ActivationFunction& activation_function = effective_activation(network, layer_index);
         Values activation = activation_function.forward(pre_activation);
-        if (activation.size() != layer.output_size) {
-            throw std::invalid_argument(
-                "Activation result size does not match layer output size."
-            );
-        }
-
-        for (const double value : activation) {
-            if (!std::isfinite(value)) {
-                throw std::runtime_error(
-                    "Activation result must be finite."
-                );
-            }
-        }
+        detail::require_vector<std::runtime_error>(activation, layer.output_size, "Activation result");
         cache.activations.push_back(activation);
     }
 
@@ -868,9 +762,8 @@ ForwardCache forward_pass(const MLP& network, const Values& input)
 }
 
 ForwardTangent forward_jvp(const MLP& network, const ForwardCache& cache, const NetworkTangent& parameter_tangent){
-    validate_network(network);
     validate_gradients_like(network, parameter_tangent);
-    validate_forward_inputs(network, cache);
+    detail::validate_forward_cache(network, cache);
 
     ForwardTangent tangent;
     tangent.activations.emplace_back(network.layer_sizes.front(), 0.0);
@@ -905,13 +798,7 @@ ForwardTangent forward_jvp(const MLP& network, const ForwardCache& cache, const 
         if (!activation.jvp)
             throw std::invalid_argument("Activation function must supply valid JVP callback");
         const Values val = activation.jvp(cache.pre_activations[layer_idx], pre_activation_tangent);
-        if (val.size() != cache.pre_activations[layer_idx].size())
-            throw std::invalid_argument("Activation function prodcued a different sized vector");
-        for (auto value : val)
-        {
-            if (!std::isfinite(value))
-                throw std::overflow_error("Activation function application resulted in overflow.");
-        }
+        detail::require_vector<std::overflow_error>(val, layer.output_size, "Activation JVP result");
         tangent.activations.push_back(val);
     }
 
@@ -926,12 +813,6 @@ NetworkGradients make_zero_gradients_like(const MLP& network) {
 	validate_network(network);
 	NetworkGradients gradients;
     for (const DenseLayer& layer : network.layers) {
-        if (layer.weights.size() != layer.input_size * layer.output_size) {
-            throw std::invalid_argument("Layer weight count does not match layer shape.");
-        }
-        if (layer.biases.size() != layer.output_size) {
-            throw std::invalid_argument("Layer bias count does not match layer shape.");
-        }
 		LayerGradients layer_gradients;
 		layer_gradients.weights.resize(layer.weights.size(), 0.0);
 		layer_gradients.biases.resize(layer.biases.size(), 0.0);
@@ -940,131 +821,21 @@ NetworkGradients make_zero_gradients_like(const MLP& network) {
     return gradients;
 }
 
-void validate_backward_inputs(const MLP& network, const ForwardCache& cache, const Values& target)
-{
+void validate_backward_inputs(const MLP& network, const ForwardCache& cache, const Values& target) {
     validate_network(network);
-
-    if (cache.activations.size() != network.layer_sizes.size()) {
-        throw std::invalid_argument(
-            "Forward cache activation count does not match network architecture."
-        );
-    }
-
-    if (cache.pre_activations.size() != network.layers.size()) {
-        throw std::invalid_argument(
-            "Forward cache pre-activation count does not match network layers."
-        );
-    }
-
-    for (std::size_t layer_index = 0; layer_index < cache.activations.size(); ++layer_index) {
-        const Values& activation = cache.activations[layer_index];
-
-        if (activation.size() != network.layer_sizes[layer_index]) {
-            throw std::invalid_argument(
-                "Forward cache activation size does not match network architecture."
-            );
-        }
-
-        for (const double value : activation) {
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Forward cache activations must be finite.");
-            }
-        }
-    }
-
-    for (std::size_t layer_index = 0;
-         layer_index < cache.pre_activations.size();
-         ++layer_index) {
-        const Values& pre_activation = cache.pre_activations[layer_index];
-
-        if (pre_activation.size() != network.layers[layer_index].output_size) {
-            throw std::invalid_argument(
-                "Forward cache pre-activation size does not match layer output size."
-            );
-        }
-
-        for (const double value : pre_activation) {
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Forward cache pre-activations must be finite.");
-            }
-        }
-    }
-
-    if (target.size() != network.layer_sizes.back()) {
-        throw std::invalid_argument("Target size does not match network output layer size.");
-    }
-
-    for (const double value : target) {
-        if (!std::isfinite(value)) {
-            throw std::invalid_argument("Target values must be finite.");
-        }
-
-        if (value < 0.0 || value > 1.0) {
-            throw std::invalid_argument("Target values must be in the range [0,1].");
-        }
+    detail::validate_forward_cache(network, cache);
+    detail::require_size(target.size(), network.layer_sizes.back(), "Targets");
+    for (double value : target) {
+        detail::require_closed_unit_interval(value, "Target");
     }
 }
 
-void validate_backward_inputs(const MLP& network, const ForwardCache& cache, const Values& target, const ObjectiveFunctions& objective)
-{
+void validate_backward_inputs(const MLP& network, const ForwardCache& cache, const Values& target,
+                              const ObjectiveFunctions& objective) {
     validate_objective_functions(objective);
     validate_network(network);
-
-    if (cache.activations.size() != network.layer_sizes.size()) {
-        throw std::invalid_argument(
-            "Forward cache activation count does not match network architecture."
-        );
-    }
-
-    if (cache.pre_activations.size() != network.layers.size()) {
-        throw std::invalid_argument(
-            "Forward cache pre-activation count does not match network layers."
-        );
-    }
-
-    for (std::size_t layer_index = 0; layer_index < cache.activations.size(); ++layer_index) {
-        const Values& activation = cache.activations[layer_index];
-
-        if (activation.size() != network.layer_sizes[layer_index]) {
-            throw std::invalid_argument(
-                "Forward cache activation size does not match network architecture."
-            );
-        }
-
-        for (const double value : activation) {
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Forward cache activations must be finite.");
-            }
-        }
-    }
-
-    for (std::size_t layer_index = 0;
-        layer_index < cache.pre_activations.size();
-        ++layer_index) {
-        const Values& pre_activation = cache.pre_activations[layer_index];
-
-        if (pre_activation.size() != network.layers[layer_index].output_size) {
-            throw std::invalid_argument(
-                "Forward cache pre-activation size does not match layer output size."
-            );
-        }
-
-        for (const double value : pre_activation) {
-            if (!std::isfinite(value)) {
-                throw std::invalid_argument("Forward cache pre-activations must be finite.");
-            }
-        }
-    }
-
-    if (target.size() != network.layer_sizes.back()) {
-        throw std::invalid_argument("Target size does not match network output layer size.");
-    }
-
-    for (const double value : target) {
-        if (!std::isfinite(value)) {
-            throw std::invalid_argument("Target values must be finite.");
-        }
-    }
+    detail::validate_forward_cache(network, cache);
+    detail::require_vector(target, network.layer_sizes.back(), "Targets");
 }
 
 #pragma endregion
@@ -1093,12 +864,6 @@ NetworkGradients backward(const MLP& network, const ForwardCache& cache, const V
 
     const std::size_t output_layer_index = network.layers.size() - 1;
     const std::size_t output_width = network.layers[output_layer_index].output_size;
-    const Values& output_logits = cache.pre_activations.back();
-
-    if (!(output_logits.size() == output_width)) {
-        throw std::invalid_argument("Output logits size is not equal to output width");
-    }
-
     const Values& objective_input = objective.input_domain ==
         ObjectiveInputDomain::PreActivation
         ? cache.pre_activations.back()
@@ -1107,19 +872,7 @@ NetworkGradients backward(const MLP& network, const ForwardCache& cache, const V
     Values output_sample_loss_grad =
         objective.sample_loss_gradient(objective_input, target);
 
-    if (output_sample_loss_grad.size() != output_width) {
-        throw std::invalid_argument(
-            "Objective gradient size does not match the network output width."
-        );
-    }
-
-    for (const double component : output_sample_loss_grad) {
-        if (!std::isfinite(component)) {
-            throw std::invalid_argument(
-                "Objective gradient values must be finite."
-            );
-        }
-    }
+    detail::require_vector(output_sample_loss_grad, output_width, "Objective output gradient");
 
     if (objective.input_domain == ObjectiveInputDomain::ActivatedOutput) {
         const ActivationFunction& output_activation =
@@ -1128,18 +881,7 @@ NetworkGradients backward(const MLP& network, const ForwardCache& cache, const V
             cache.pre_activations.back(),
             output_sample_loss_grad
         );
-        if (output_sample_loss_grad.size() != output_width) {
-            throw std::invalid_argument(
-                "Output activation backward result does not match output width."
-            );
-        }
-        for (const double component : output_sample_loss_grad) {
-            if (!std::isfinite(component)) {
-                throw std::runtime_error(
-                    "Output activation backward result must be finite."
-                );
-            }
-        }
+        detail::require_vector<std::runtime_error>(output_sample_loss_grad, output_width, "Activation backward result");
     }
 
     deltas[output_layer_index] = std::move(output_sample_loss_grad);
@@ -1158,13 +900,7 @@ NetworkGradients backward(const MLP& network, const ForwardCache& cache, const V
                 transported_grad[j] += next_layer.weight(r, j) * deltas[next_layer_index][r];
             }
         }
-        for (const double value : transported_grad) {
-            if (!std::isfinite(value)) {
-                throw std::overflow_error(
-                    "Transported gradient is not finite."
-                );
-            }
-        }
+        detail::require_finite<std::overflow_error>(transported_grad, "Transported gradient");
         const ActivationFunction& activation_function = effective_activation(network, layer_index);
         Values hidden_delta =
             activation_function.backward(
@@ -1172,19 +908,7 @@ NetworkGradients backward(const MLP& network, const ForwardCache& cache, const V
                 transported_grad
             );
 
-        if (hidden_delta.size() != layer.output_size) {
-            throw std::invalid_argument(
-                "Activation backward result size does not match layer output size."
-            );
-        }
-
-        for (const double value : hidden_delta) {
-            if (!std::isfinite(value)) {
-                throw std::runtime_error(
-                    "Activation backward result must be finite."
-                );
-            }
-        }
+        detail::require_vector<std::runtime_error>(hidden_delta, layer.output_size, "Activation backward result");
 
         deltas[layer_index] = std::move(hidden_delta);
     }
@@ -1226,9 +950,7 @@ NetworkGradients batch_gradients(
     BatchExecutionOptions execution
 ) {
     detail::validate_execution_options(execution);
-    if (batch.empty()) {
-        throw std::invalid_argument("Batch must not be empty.");
-    }
+    detail::require_nonempty(batch.size(), "Batch");
     validate_network(network);
 	validate_objective_functions(objective);
 
@@ -1294,33 +1016,8 @@ NetworkGradients loss_hessian_vector_product(
     Values output_loss_gradient = objective.sample_loss_gradient(objective_input, target);
     Values output_loss_gradient_tangent = objective.sample_loss_hessian_vector_product(objective_input, target, objective_input_tangent);
 
-    const auto validate_output_vector =
-        [output_width](const Values& values, const char* description) {
-            if (values.size() != output_width) {
-                throw std::invalid_argument(
-                    std::string(description) +
-                    " size does not match network output width."
-                );
-            }
-
-            for (const double value : values) {
-                if (!std::isfinite(value)) {
-                    throw std::runtime_error(
-                        std::string(description) +
-                        " must contain only finite values."
-                    );
-                }
-            }
-        };
-
-    validate_output_vector(
-        output_loss_gradient,
-        "Objective output gradient"
-    );
-    validate_output_vector(
-        output_loss_gradient_tangent,
-        "Objective output-gradient directional derivative"
-    );
+    detail::require_vector<std::runtime_error>(output_loss_gradient, output_width, "Objective output gradient");
+    detail::require_vector<std::runtime_error>(output_loss_gradient_tangent, output_width, "Objective output-gradient directional derivative");
 
     std::vector<Values> deltas;
     std::vector<Values> delta_tangents;
@@ -1359,14 +1056,8 @@ NetworkGradients loss_hessian_vector_product(
                 output_loss_gradient_tangent
             );
     }
-    validate_output_vector(
-        deltas[output_layer_idx],
-        "Output delta"
-    );
-    validate_output_vector(
-        delta_tangents[output_layer_idx],
-        "Output delta directional derivative"
-    );
+    detail::require_vector<std::runtime_error>(deltas[output_layer_idx], output_width, "Output delta");
+    detail::require_vector<std::runtime_error>(delta_tangents[output_layer_idx], output_width, "Output delta directional derivative");
 
     for (std::size_t next_layer_idx = output_layer_idx; next_layer_idx > 0; --next_layer_idx) {
         const std::size_t layer_idx = next_layer_idx - 1;
@@ -1393,33 +1084,8 @@ NetworkGradients loss_hessian_vector_product(
             }
         }
 
-        const auto validate_layer_vector =
-            [&layer](const Values& values, const char* description) {
-                if (values.size() != layer.output_size) {
-                    throw std::invalid_argument(
-                        std::string(description) +
-                        " size does not match layer output width."
-                    );
-                }
-
-                for (const double value : values) {
-                    if (!std::isfinite(value)) {
-                        throw std::runtime_error(
-                            std::string(description) +
-                            " must contain only finite values."
-                        );
-                    }
-                }
-            };
-
-        validate_layer_vector(
-            transported_gradient,
-            "Transported gradient"
-        );
-        validate_layer_vector(
-            transported_gradient_tangent,
-            "Transported-gradient directional derivative"
-        );
+        detail::require_vector<std::runtime_error>(transported_gradient, layer.output_size, "Transported gradient");
+        detail::require_vector<std::runtime_error>(transported_gradient_tangent, layer.output_size, "Transported-gradient directional derivative");
 
         const ActivationFunction& activation =
             effective_activation(network, layer_idx);
@@ -1443,14 +1109,8 @@ NetworkGradients loss_hessian_vector_product(
             transported_gradient_tangent
         );
 
-        validate_layer_vector(
-            deltas[layer_idx],
-            "Hidden-layer delta"
-        );
-        validate_layer_vector(
-            delta_tangents[layer_idx],
-            "Hidden-layer delta directional derivative"
-        );
+        detail::require_vector<std::runtime_error>(deltas[layer_idx], layer.output_size, "Hidden-layer delta");
+        detail::require_vector<std::runtime_error>(delta_tangents[layer_idx], layer.output_size, "Hidden-layer delta directional derivative");
     }
     NetworkGradients hvp = make_zero_gradients_like(network);
 
@@ -1525,11 +1185,7 @@ double gradient_l2_norm(const NetworkGradients& gradients) {
 
     for (const LayerGradients& layer_gradients : gradients.layers) {
         for (const double gradient : layer_gradients.weights) {
-            if (!std::isfinite(gradient)) {
-                throw std::invalid_argument(
-                    "Gradient values must be finite."
-                );
-            }
+            detail::require_finite(gradient, "Gradient values");
 
             sum_of_squares += gradient * gradient;
             if (!std::isfinite(sum_of_squares)) {
@@ -1540,11 +1196,7 @@ double gradient_l2_norm(const NetworkGradients& gradients) {
         }
 
         for (const double gradient : layer_gradients.biases) {
-            if (!std::isfinite(gradient)) {
-                throw std::invalid_argument(
-                    "Gradient values must be finite."
-                );
-            }
+            detail::require_finite(gradient, "Gradient values");
 
             sum_of_squares += gradient * gradient;
             if (!std::isfinite(sum_of_squares)) {
@@ -1563,21 +1215,13 @@ double maximum_absolute_gradient(const NetworkGradients& gradients) {
 
     for (const LayerGradients& layer_gradients : gradients.layers) {
         for (const double gradient : layer_gradients.weights) {
-            if (!std::isfinite(gradient)) {
-                throw std::invalid_argument(
-                    "Gradient values must be finite."
-                );
-            }
+            detail::require_finite(gradient, "Gradient values");
 
             maximum = std::max(maximum, std::abs(gradient));
         }
 
         for (const double gradient : layer_gradients.biases) {
-            if (!std::isfinite(gradient)) {
-                throw std::invalid_argument(
-                    "Gradient values must be finite."
-                );
-            }
+            detail::require_finite(gradient, "Gradient values");
 
             maximum = std::max(maximum, std::abs(gradient));
         }
@@ -1588,43 +1232,18 @@ double maximum_absolute_gradient(const NetworkGradients& gradients) {
 
 bool learning_rate_is_valid(const double learning_rate) noexcept
 {
-    return std::isfinite(learning_rate) && learning_rate > 0.0;
+    return detail::is_positive_finite(learning_rate);
 }
 
 void validate_gradients_like(const MLP& network, const NetworkGradients& gradients) {
     validate_network(network);
-    if (gradients.layers.size() != network.layers.size()) {
-        throw std::invalid_argument(
-            "Gradient layer count does not match network layer count."
-        );
-    }
-    for (std::size_t i = 0; i < network.layers.size(); ++i) {
-        for (std::size_t j = 0; j < gradients.layers[i].weights.size(); ++j) {
-            if (!std::isfinite(gradients.layers[i].weights[j]))
-                throw std::invalid_argument("Weight gradient is not finite");
-        }
-        for (std::size_t j = 0; j < gradients.layers[i].biases.size(); ++j) {
-            if (!std::isfinite(gradients.layers[i].biases[j]))
-                throw std::invalid_argument("Bias gradient is not finite");
-        }
-        if (gradients.layers[i].weights.size() != network.layers[i].weights.size()) {
-            throw std::invalid_argument(
-                "Gradient weight count does not match network layer weight count."
-            );
-        }
-        if (gradients.layers[i].biases.size() != network.layers[i].biases.size()) {
-            throw std::invalid_argument(
-                "Gradient bias count does not match network layer bias count."
-            );
-        }
-    }
+    detail::require_gradient_shape(gradients, network);
+    detail::require_finite(gradients);
 }
 
 void apply_gradient(MLP& network, const NetworkGradients& gradients, const double learning_rate)
 {
-    if (!learning_rate_is_valid(learning_rate)) {
-        throw std::invalid_argument("Learning rate must be positive and finite.");
-    }
+    detail::require_positive(learning_rate, "Learning rate");
 
 	validate_gradients_like(network, gradients);
 	MLP candidate = network;

@@ -1,3 +1,4 @@
+#include "detail/validation.hpp"
 #include <nablanet/norms.hpp>
 
 #include <algorithm>
@@ -9,18 +10,9 @@
 namespace nablanet {
 namespace {
 
-void validate_values(const Values& values)
-{
-    for (const double value : values) {
-        if (!std::isfinite(value)) {
-            throw std::invalid_argument("Norm inputs must be finite.");
-        }
-    }
-}
-
 double evaluate_lp(const Values& values, const double p)
 {
-    validate_values(values);
+    detail::require_finite(values, "Norm input");
     double maximum = 0.0;
     for (const double value : values) {
         maximum = std::max(maximum, std::abs(value));
@@ -76,7 +68,7 @@ void validate_norm_function(const NormFunction& norm)
 double vector_norm(const Values& values, const NormFunction& norm)
 {
     validate_norm_function(norm);
-    validate_values(values);
+    detail::require_finite(values, "Norm input");
     if (values.empty()) {
         return 0.0;
     }
@@ -98,8 +90,6 @@ double network_norm(
     Values values;
     values.reserve(parameter_count(network));
     for (const DenseLayer& layer : network.layers) {
-        validate_values(layer.weights);
-        validate_values(layer.biases);
         values.insert(values.end(), layer.weights.begin(), layer.weights.end());
         if (include_biases) {
             values.insert(values.end(), layer.biases.begin(), layer.biases.end());

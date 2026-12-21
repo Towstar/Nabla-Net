@@ -6,6 +6,10 @@ breaking changes.
 
 ## Unreleased
 
+- Unified plain, classical-momentum, and Nesterov SGD. Optimizer specifications
+  expose their step requirements, supported features, and configured options.
+- Shared input validation across networks, objectives, optimizers, and training
+  now reports expected and actual sizes for shape mismatches.
 - Added an extensible, standalone norm contract with `vector_norm` and
   `network_norm` overloads for parameters and gradients, plus stable L-p
   evaluation for real p >= 1 and infinity.

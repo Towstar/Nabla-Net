@@ -5,8 +5,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <iosfwd>
+#include <utility>
 #include <vector>
 
 #include "objective_functions.hpp"
@@ -62,6 +64,53 @@ public:
 // stores a function that creates a new optimizer instance
 using OptimizerFactory = std::function<std::unique_ptr<Optimizer>()>;
 
+/// Objective evaluations performed by step() after receiving the current loss
+/// and gradient. LineSearch uses trial evaluations to select an update.
+enum class ObjectiveReevaluation { None, PostUpdateLoss, LineSearch };
+
+/// Method requirements and optional features, independent of the options
+/// chosen for a particular run. Batching and proximal support are on the spec.
+struct OptimizerTraits {
+    bool requires_gradients{true};
+    ObjectiveReevaluation objective_reevaluation{ObjectiveReevaluation::None};
+    bool requires_matrix_parameters{};
+    bool requires_curvature_products{};
+    bool requires_smooth_regularizers{};
+    bool supports_learning_rate_schedule{};
+    bool supports_classical_momentum{};
+    bool supports_nesterov_momentum{};
+    bool supports_dampening{};
+    bool supports_decoupled_weight_decay{};
+
+    bool requires_objective_reevaluation() const noexcept {
+        return objective_reevaluation != ObjectiveReevaluation::None;
+    }
+
+    bool requires_trial_evaluations() const noexcept {
+        return objective_reevaluation == ObjectiveReevaluation::LineSearch;
+    }
+};
+
+/// Keeps the inspectable options and the options used for construction in
+/// one place. Custom optimizers can use this with their own options type.
+template<class Options>
+class ConfiguredOptimizerFactory {
+public:
+    using Create = std::function<std::unique_ptr<Optimizer>(const Options&)>;
+
+    ConfiguredOptimizerFactory(Options options, Create create)
+        : options_(std::move(options)), create_(std::move(create)) {
+        if (!create_) throw std::invalid_argument("Optimizer factory cannot be empty.");
+    }
+
+    const Options& options() const noexcept { return options_; }
+    std::unique_ptr<Optimizer> operator()() const { return create_(options_); }
+
+private:
+    Options options_;
+    Create create_;
+};
+
 /// <summary>
 /// Direct data members of <c>OptimizerSpec</c>:
 /// <para><c>name</c> (<c>std::string</c>).</para>
@@ -76,21 +125,34 @@ struct OptimizerSpec {
     };
     OptimizerFactory make;
     bool supports_proximal{ false };
+    OptimizerTraits traits{};
+
+    /// Returns the factory's options without creating an optimizer or calling
+    /// a schedule. Returns nullptr for another type or an opaque custom factory.
+    template<class Options>
+    const Options* configuration() const noexcept {
+        const auto* factory = make.target<ConfiguredOptimizerFactory<Options>>();
+        return factory ? &factory->options() : nullptr;
+    }
 };
 
 using LearningRateSchedule =
 std::function<double(std::size_t update_index)>;
 
-/// <summary>
-/// Direct data members of <c>SGDOptions</c>:
-/// <para><c>learning_rate_schedule</c> (<c>LearningRateSchedule</c>).</para>
-/// </summary>
+enum class MomentumMode { None, Classical, Nesterov };
+
+/// With momentum, the first buffer is the full gradient. Subsequent buffers
+/// are momentum * previous + (1 - dampening) * gradient. Classical SGD uses
+/// the buffer directly. Nesterov uses gradient + momentum * buffer.
 struct SGDOptions {
     LearningRateSchedule learning_rate_schedule{
         [](std::size_t) {
             return 0.01;
         }
     };
+    MomentumMode momentum_mode{MomentumMode::None};
+    double momentum{0.5};  // Used by Classical and Nesterov.
+    double dampening{0.0}; // [0, 1] for Classical. Must be zero otherwise.
 };
 
 /// <summary>
@@ -237,7 +299,7 @@ OptimizerSpec make_sgd(
 );
 
 /// <summary>
-/// Creates a momentum stochastic-gradient-descent optimizer specification.
+/// Compatibility entry point for classical SGD with zero dampening.
 /// </summary>
 OptimizerSpec make_momentum_sgd(MomentumSGDOptions options = {});
 
@@ -372,7 +434,8 @@ OptimizerSpec make_custom_optimizer(
     std::string name,
     OptimizerRequirement requirement,
     OptimizerFactory factory,
-    bool supports_proximal = false
+    bool supports_proximal = false,
+    OptimizerTraits traits = {}
 );
 
 /// <summary>

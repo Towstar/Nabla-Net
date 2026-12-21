@@ -110,6 +110,77 @@ symbols live in `namespace nablanet`:
 const nablanet::MLP network = nablanet::make_mlp({2, 3, 1}, 7);
 ```
 
+## SGD and momentum
+
+`make_sgd()` uses plain SGD. Select a momentum mode through `SGDOptions`.
+
+```cpp
+using namespace nablanet;
+
+SGDOptions options;
+options.learning_rate_schedule = [](std::size_t) { return 0.01; };
+options.momentum_mode = MomentumMode::Nesterov;
+options.momentum = 0.9;
+const OptimizerSpec optimizer = make_sgd(options);
+```
+
+Let `g` be the supplied batch gradient, `mu` the momentum coefficient, and
+`d` the dampening. After each reset the first momentum buffer is the full
+gradient, `v = g`. On subsequent steps, `v = mu * v_previous + (1 - d) * g`.
+The buffer stores gradients independently of the learning rate.
+
+| Mode | Direction used for the update | Dampening |
+| --- | --- | --- |
+| `None` (default) | `g` | Zero |
+| `Classical` | `v` | Any value in `[0, 1]`, default zero |
+| `Nesterov` | `g + mu * v` | Zero |
+
+All three modes subtract the current scheduled rate times the direction from
+each weight and bias. The schedule starts at index zero and advances after a
+successful update. The coefficient defaults to `0.5` and must be in `[0, 1)`.
+It is inactive in plain SGD. Nesterov requires a positive coefficient and uses
+the gradient at the current parameters. A rejected step preserves the
+parameters, momentum buffer, and schedule index.
+
+`make_momentum_sgd()` and `Optimizers::MomentumSGD` select classical momentum
+with zero dampening and retain the `MomentumSGD` report name.
+
+## Inspecting an optimizer
+
+`OptimizerSpec::traits` describes the method. `configuration<T>()` returns
+a read-only pointer to the options its factory uses. For example, plain SGD
+advertises Nesterov support even when its selected mode is `None`.
+
+```cpp
+const auto spec = nablanet::make_sgd();
+const bool can_use_nesterov = spec.traits.supports_nesterov_momentum;
+const auto* options = spec.configuration<nablanet::SGDOptions>();
+const auto active_mode = options->momentum_mode;  // MomentumMode::None
+```
+
+| Built-in methods | Objective reevaluation in a step | Requires curvature products | Batching | Proximal updates |
+| --- | --- | --- | --- | --- |
+| SGD modes, AdaGrad, RMSProp, Adam, AdamW, CAdamW | Loss at the updated parameters for reporting | No | Full, mini-batch, or stochastic | Supported |
+| L-BFGS | Trial points in a line search | No | Deterministic full batch | Unsupported |
+| Newton-CG | Trial points in a line search | Yes, exact Hessian-vector products | Deterministic full batch | Unsupported |
+
+All built-ins require gradients. Each accepts the network's per-layer
+coordinates without requiring matrix-shaped parameter blocks. Both line-search
+methods report `requires_trial_evaluations()` and require smooth regularizers.
+The scheduled methods advertise learning-rate
+schedule support. AdamW and CAdamW advertise decoupled weight decay even when
+the configured coefficient is zero. The existing `requirement` and
+`supports_proximal` fields expose the batching and proximal contracts.
+
+Configuration queries neither construct an optimizer nor evaluate a schedule.
+Use each built-in's options type, including `SGDOptions` for the legacy
+momentum factory. A mismatched type or an opaque custom factory returns
+`nullptr`. The pointer is valid while the spec and its factory are in place.
+Custom optimizers can pass their traits to `make_custom_optimizer` and wrap
+their factory in `ConfiguredOptimizerFactory<MyOptions>` to expose their
+own options. Traits describe the optimizer step. The trainer also computes
+gradients for its reports and stopping conditions.
+
 ## Standalone norms
 
 `<nablanet/norms.hpp>` (also included by the umbrella header) provides read-only
