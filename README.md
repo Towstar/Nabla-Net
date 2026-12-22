@@ -1,14 +1,76 @@
 # NablaNet
 
 NablaNet is a dependency-free C++20 optimization and multilayer-perceptron library written
-from first principles. It is an MIT-licensed educational project: the public
-API and test suite are designed to make model construction, objectives,
+from first principles. The code uses the MIT license. The public API and
+test suite are designed to make model construction, objectives,
 optimization, and curvature methods inspectable.
 
 The initial `0.x` series is static-library only. It provides dense MLPs,
 configurable activations and initializers, binary/softmax objectives, MSE,
 regularization, SGD through AdamW/CAdamW, deterministic training, exact
 Hessian-vector products, Newton-CG, and L-BFGS.
+
+## Bundled datasets
+
+All three calls work offline from any directory, including after installation.
+Link `NablaNet::NablaNet` and include the public umbrella header.
+
+```cpp
+#include <nablanet/nablanet.hpp>
+
+int main() {
+    using namespace nablanet;
+    auto power = load_power_plant();
+    auto letters = load_letter_recognition();
+    auto heat = load_heat_equation();
+}
+```
+
+| Dataset | Contents | Runnable example |
+| --- | --- | --- |
+| Power Plant | 9,568 rows, 4 inputs, electrical output in MW | [Regression](examples/power_plant.cpp) |
+| Letter Recognition | 20,000 rows, 16 inputs, 26 classes | [Classification](examples/letter_recognition.cpp) |
+| Heat | 10,000 supervised points plus conditions, collocation points and a clean grid | [Supervised field regression](examples/heat_equation.cpp) |
+| Generated equations | Analytical `Heat1D`, `BurgersTravelingWave1D`, `ExponentialDecayODE`, `UnderdampedOscillatorODE` and exact grid transitions for `OrnsteinUhlenbeckSDE` and `GeometricBrownianMotionSDE` | [Presets, paths and noise](examples/equations.cpp) |
+
+The two tables return `TabularDataset` with raw `.samples` in source order.
+Heat returns `EquationDataset` with trainable `.observations` and a separate
+`.reference` grid. Choose a preset or pass its physical parameters directly.
+
+```cpp
+#include <nablanet/nablanet.hpp>
+#include <random>
+
+int main() {
+    using namespace nablanet;
+    GenerationOptions options;
+    options.noise_seed = 123;
+    options.observation_noise = Noise::builtin(NoiseKind::Gaussian, 0.02);
+    auto wave = generate_equation(EquationKind::BurgersTravelingWave1D, options);
+
+    options.observation_noise = Noise::custom(
+        [d = std::student_t_distribution<double>{5}](NoiseRng& rng) mutable -> double {
+            return 0.02 * d(rng);
+        });
+    auto heat = generate_equation(HeatParameters{.alpha = 0.2}, options);
+}
+```
+
+A custom law needs only a copyable callable returning the final additive error.
+It requires no metadata, subclass, registration, enum change or library edit.
+Here `0.02` is the Gaussian standard deviation and a scale multiplier for
+Student-t. [The dataset guide](docs/datasets.md) covers sampling, splitting,
+training-only preprocessing, process noise and measurement noise.
+
+**Data credits.** Pınar Tüfekci and Heysem Kaya created
+[Combined Cycle Power Plant](https://doi.org/10.24432/C5002N). NablaNet
+converts one complete worksheet to CSV. David Slate created
+[Letter Recognition](https://doi.org/10.24432/C5ZP40). Its original table
+is embedded unchanged and the loader encodes A–Z as 0–25. Both datasets
+come from the UCI Machine Learning Repository under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+See [dataset credits and modification notices](DATASET_CREDITS.md).
+The equation benchmarks are generated independently from the models in the guide.
 
 ## Requirements
 
@@ -716,4 +778,5 @@ Each release must update `VERSION` and `CHANGELOG.md`, pass the CTest suite,
 verify the installed CMake consumer, and pass `conan create .` for the
 supported configurations.
 
-See [LICENSE.txt](LICENSE.txt) for the MIT license.
+The [MIT license](LICENSE.txt) covers the code. The two bundled UCI tables
+are [licensed separately under CC BY 4.0](DATASET_CREDITS.md).

@@ -1,9 +1,11 @@
 #pragma once
 
 // Stable high-level umbrella include for consumers of the installed library.
-// It exposes model construction, norms, objectives, optimizers, and training. CSV
+// It exposes datasets, models, norms, objectives, optimizers and training. CSV
 // helpers and line-search implementation mechanics intentionally remain
 // source-private implementation details.
+#include "datasets.hpp"
+#include "equations.hpp"
 #include "execution.hpp"
 #include "gradient_transforms.hpp"
 #include "groups.hpp"

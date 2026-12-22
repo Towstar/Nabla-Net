@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "datasets": {
+    "power_plant.csv": {
+      "url": "https://archive.ics.uci.edu/static/public/294/combined%2Bcycle%2Bpower%2Bplant.zip",
+      "archive": "combined%2Bcycle%2Bpower%2Bplant.zip",
+      "source": {
+        "bytes": 3674852,
+        "sha256": "cc7b2a4977c0a44e8221c91d9a7e5746b3c68186cff7e5c61c70af6432b98c7a"
+      },
+      "member": "CCPP/Folds5x2_pp.xlsx",
+      "member_data": {
+        "bytes": 2029440,
+        "sha256": "ccd490981db2a2f079963b3d9f0aea30d9d338900a0285428dfc6385396f4651"
+      },
+      "worksheet": "Sheet1",
+      "conversion": "First worksheet, original numeric XML strings, header and LF",
+      "packaged": {
+        "bytes": 355048,
+        "sha256": "fbb466a79aec85d71d7f5b6ec471c3d974ab557897fe9be8a7574dd35e7519f1"
+      },
+      "retrieved_utc": "2026-12-22"
+    },
+    "letter-recognition.data": {
+      "url": "https://archive.ics.uci.edu/static/public/59/letter%2Brecognition.zip",
+      "archive": "letter%2Brecognition.zip",
+      "source": {
+        "bytes": 387167,
+        "sha256": "3b5f07a334697b6cace4fbae22940393a18fee596e73f68d97ce5973d52dc60f"
+      },
+      "member": "letter-recognition.data",
+      "member_data": {
+        "bytes": 712565,
+        "sha256": "2b89f3602cf768d3c8355267d2f13f2417809e101fc2b5ceee10db19a60de6e2"
+      },
+      "worksheet": null,
+      "conversion": "Unmodified label-first member bytes",
+      "packaged": {
+        "bytes": 712565,
+        "sha256": "2b89f3602cf768d3c8355267d2f13f2417809e101fc2b5ceee10db19a60de6e2"
+      },
+      "retrieved_utc": "2026-12-22"
+    }
+  }
+}

@@ -22,6 +22,9 @@ option(NABLANET_BUILD_EXAMPLES "Build NablaNet usage examples" OFF)
 
 set(NABLANET_CORE_SOURCES
     src/common.cpp
+    src/datasets.cpp
+    src/equations.cpp
+    src/noise.cpp
     src/execution.cpp
     src/gradient_transforms.cpp
     src/mlp.cpp
@@ -36,6 +39,8 @@ set(NABLANET_CORE_SOURCES
 )
 
 add_library(NablaNet STATIC ${NABLANET_CORE_SOURCES})
+target_include_directories(NablaNet PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+include(cmake/EmbedTables.cmake)
 add_library(NablaNet::NablaNet ALIAS NablaNet)
 target_link_libraries(NablaNet PUBLIC Threads::Threads)
 
@@ -67,6 +72,11 @@ if(NABLANET_BUILD_EXAMPLES)
     add_executable(nablanet_groups examples/groups.cpp)
     target_link_libraries(nablanet_groups PRIVATE NablaNet::NablaNet)
 
+    foreach(example IN ITEMS power_plant letter_recognition heat_equation equations)
+        add_executable(nablanet_${example} examples/${example}.cpp)
+        target_link_libraries(nablanet_${example} PRIVATE NablaNet::NablaNet)
+    endforeach()
+
     add_executable(nablanet_concurrency_benchmark examples/concurrency_benchmark.cpp)
     target_link_libraries(nablanet_concurrency_benchmark PRIVATE NablaNet::NablaNet)
 endif()
@@ -88,6 +98,8 @@ if(BUILD_TESTING)
     add_nablanet_test(nablanet_test_parameters tests/test_parameters.cpp Numerics)
     add_nablanet_test(nablanet_test_problem tests/test_problem.cpp Optimizers)
     add_nablanet_test(nablanet_test_groups tests/test_groups.cpp Optimizers)
+    add_nablanet_test(nablanet_test_datasets tests/test_datasets.cpp Datasets)
+    add_nablanet_test(nablanet_test_equations tests/test_equations.cpp Numerics)
     add_nablanet_test(nablanet_test_numerics tests/test_numerics.cpp Numerics)
     add_nablanet_test(nablanet_test_validation tests/test_validation.cpp Numerics)
     add_nablanet_test(nablanet_test_norms tests/test_norms.cpp Numerics)
@@ -125,8 +137,12 @@ install(DIRECTORY include/nablanet
     FILES_MATCHING PATTERN "*.hpp"
 )
 
-install(FILES LICENSE.txt
+install(FILES LICENSE.txt DATASET_CREDITS.md
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/NablaNet
+)
+
+install(FILES data/NOTICE.txt data/manifest.json
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/NablaNet/data
 )
 
 install(EXPORT NablaNetTargets

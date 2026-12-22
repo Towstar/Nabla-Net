@@ -24,6 +24,18 @@ struct StepCounter final : nablanet::TrainingObserver {
 
 int main()
 {
+    const auto power = nablanet::load_power_plant();
+    const auto letters = nablanet::load_letter_recognition();
+    const auto heat = nablanet::load_heat_equation();
+    nablanet::GenerationOptions generation;
+    generation.sampling = nablanet::TimeSampling{2, 0, 3};
+    generation.observation_noise = nablanet::Noise::custom(
+        [n = 0](nablanet::NoiseRng&) mutable { return 0.25 * ++n; });
+    const auto decay = nablanet::generate_equation(nablanet::DecayParameters{}, generation);
+    if (power.samples.size() != 9568 || letters.samples.size() != 20000 ||
+        heat.reference.size() != 10201 || decay.observations[1].target[0] != decay.clean_targets[1][0] + 0.5)
+        return 1;
+
     nablanet::MLP network = nablanet::make_zero_network({ 1, 1 });
     network.layers[0].weights[0] = 3.0;
     network.layers[0].biases[0] = 4.0;

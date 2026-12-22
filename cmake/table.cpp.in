@@ -1,0 +1,15 @@
+#include "detail/datasets.hpp"
+
+namespace nablanet {
+
+TabularDataset load_@name@() {
+    using namespace std::string_view_literals;
+    static constexpr std::string_view chunks[] = {
+@chunks@    };
+    std::string table;
+    table.reserve(@length@);
+    for (auto chunk : chunks) table.append(chunk);
+    return detail::parse_@name@(table);
+}
+
+} // namespace nablanet

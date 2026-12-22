@@ -6,6 +6,10 @@ breaking changes.
 
 ## Unreleased
 
+- Bundled the UCI Combined Cycle Power Plant and Letter Recognition tables
+  with CC BY 4.0 credits, offline CMake resources and a verification script.
+  Added six generated equation benchmarks with clean references, analytical
+  derivatives or exact stochastic transitions and customizable measurement noise.
 - Extended original MLP callbacks to grouped training and manual MLP steps.
   Added joint metric proximal updates, owning parameter bindings and checked
   vector and model rebinding across reallocations.

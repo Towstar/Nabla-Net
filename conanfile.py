@@ -8,7 +8,7 @@ from conan.tools.files import load
 
 class NablaNetConan(ConanFile):
     name = "nablanet"
-    license = "MIT"
+    license = ("MIT", "CC-BY-4.0")
     homepage = "https://github.com/Towstar/Nabla-Net"
     url = "https://github.com/Towstar/Nabla-Net"
     description = "A dependency-free C++20 optimization and multilayer-perceptron library."
@@ -22,6 +22,8 @@ class NablaNetConan(ConanFile):
         "CMakeLists.txt",
         "VERSION",
         "LICENSE.txt",
+        "DATASET_CREDITS.md",
+        "data/*",
         "README.md",
         "cmake/*",
         "include/*",
