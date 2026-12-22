@@ -59,6 +59,8 @@ void test_steps(MomentumMode mode, double dampening, double w1, double b1, doubl
         throw std::runtime_error("Expected failure during candidate evaluation");
     } catch (const std::domain_error&) {}
     check_parameters(network, w1, b1);
+    require(optimizer->properties().current_step_size == 0.1 && optimizer->properties().completed_steps == 1 &&
+            !optimizer->properties().batch_mode, "Failed trial changed accepted state or inferred a batch mode");
     reject_candidate = false;
     const auto second = optimizer->step(context);
     require(second.updated && second.effective_step_size == 0.2, "Second step size");

@@ -1,5 +1,6 @@
 #include "detail/train.hpp"
 
+#include "detail/gradient_transforms.hpp"
 #include "detail/objective_functions.hpp"
 #include "detail/validation.hpp"
 
@@ -30,13 +31,18 @@ TrainingReport train(
     const ObjectiveConfig& objective
 ) {
     validate_training_inputs(network, dataset, optimizer, config, objective);
-    std::unique_ptr<Optimizer> optimizer_instance = optimizer.make();
+    // Legacy aggregate specs may supply a bare factory directly.
+    std::unique_ptr<Optimizer> optimizer_instance = optimizer.make.target<detail::RuntimeOptimizerFactory>()
+        ? optimizer.make() : detail::RuntimeOptimizerFactory{optimizer.make}();
     if (!optimizer_instance)
         throw std::runtime_error("Optimizer factory returned a null optimizer.");
     optimizer_instance->reset(network);
 
     TrainingReport report;
     report.optimizer_name = optimizer.name;
+    report.optimizer_properties = optimizer_instance->properties();
+    report.optimizer_properties.batch_mode = config.batch_mode;
+    const bool clipping = config.gradient_clipping.enabled();
 
     std::mt19937 random_engine(config.shuffle_seed);
 
@@ -62,7 +68,8 @@ TrainingReport train(
             const Dataset batch = make_batch(dataset, order, begin, end);
             const double current_loss = objective_loss(network, batch, objective, config.execution);
             NetworkGradients current_gradient = objective_gradients(network, batch, objective, config.execution);
-            const double current_gradient_norm = gradient_l2_norm(current_gradient);
+            const double current_gradient_norm = clipping
+                ? detail::scaled_gradient_norm(current_gradient) : gradient_l2_norm(current_gradient);
             if (report.steps == 0)
                 report.initial_loss = current_loss;
             if (config.gradient_tolerance.has_value() && current_gradient_norm <= *config.gradient_tolerance) {
@@ -74,21 +81,29 @@ TrainingReport train(
                 return report;
             }
             const MLP before_step = network;
+            NetworkGradients raw_gradient;
+            if (clipping) {
+                raw_gradient = current_gradient;
+                clip_gradients(current_gradient, config.gradient_clipping);
+            }
             OptimizerContext context{
                 network,
                 batch,
                 objective,
                 current_loss,
                 std::move(current_gradient),
-                config.execution
+                config.execution,
+                config.batch_mode,
+                clipping ? &raw_gradient : nullptr
             };
 
             // THE DESCENT STEP
             TrainingStepResult step_result = optimizer_instance->step(context);
+            const double reported_norm = clipping ? current_gradient_norm : step_result.gradient_norm;
 
             if (!step_result.updated) {
                 report.final_loss = step_result.new_loss;
-                report.final_gradient_norm = step_result.gradient_norm;
+                report.final_gradient_norm = reported_norm;
                 report.final_parameter_change = parameter_change(before_step, network);
                 report.completed = true;
                 report.stop_reason = TrainingStopReason::OptimizerStopped;
@@ -114,15 +129,17 @@ TrainingReport train(
             const bool completed_epoch = (end == dataset.size());
 
             report.steps++;
+            report.optimizer_properties = optimizer_instance->properties();
 
             report.final_loss = step_result.new_loss;
-            report.final_gradient_norm = step_result.gradient_norm;
+            report.final_gradient_norm = reported_norm;
             report.final_parameter_change = change;
 
             if (config.record_history) {
                 report.losses.push_back(step_result.new_loss);
-                report.gradient_norms.push_back(step_result.gradient_norm);
+                report.gradient_norms.push_back(reported_norm);
                 report.parameter_changes.push_back(change);
+                report.step_sizes.push_back(step_result.effective_step_size);
             }
 
             if (completed_epoch) {
@@ -185,10 +202,13 @@ void validate_training_inputs(
     validate_training_config(config);
     detail::validate_optimizer_objective(objective, optimizer.traits, optimizer.supports_proximal);
     detail::require_nonempty(dataset.size(), "Dataset");
+    detail::validate_clipping(config.gradient_clipping, network.layers.size());
 
     if ((optimizer.requirement == OptimizerRequirement::DeterministicFullBatch)
         && (config.batch_mode != BatchMode::FullBatch || config.shuffle))
         throw std::invalid_argument("This optimizer requires deterministic full batch training.");
+    if (!optimizer.supports_batch_mode(config.batch_mode))
+        throw std::invalid_argument("The selected optimizer does not support this batch mode.");
 }
 
 std::size_t get_effective_batch_size(

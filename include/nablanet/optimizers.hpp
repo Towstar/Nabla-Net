@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "gradient_transforms.hpp"
 #include "objective_functions.hpp"
 
 namespace nablanet {
@@ -19,6 +20,27 @@ enum class OptimizerRequirement {
     MiniBatchCompatible,
     DeterministicFullBatch
 };
+
+enum class BatchMode { FullBatch, MiniBatch, Stochastic };
+
+struct BatchModeSupport {
+    bool full_batch{true};
+    bool mini_batch{true};
+    bool stochastic{true};
+};
+
+/// Live observations. The step size belongs to the last accepted update.
+struct OptimizerProperties {
+    bool cautious{};
+    std::optional<double> cautious_epsilon{};
+    std::optional<BatchMode> batch_mode{};
+    std::optional<std::size_t> batch_size{};
+    std::size_t completed_steps{};
+    std::optional<double> current_step_size{};
+};
+
+struct OptimizerSpec;
+namespace detail { class TrackedOptimizer; }
 
 /// <summary>
 /// Direct data members of <c>OptimizerContext</c>:
@@ -36,6 +58,13 @@ struct OptimizerContext {
     double current_loss{};
     NetworkGradients current_gradient;
     BatchExecutionOptions execution{};
+    std::optional<BatchMode> batch_mode{};
+    // When clipping is active, the true derivative used for Wolfe tests and secant pairs.
+    const NetworkGradients* unclipped_gradient{};
+
+    const NetworkGradients& objective_gradient() const noexcept {
+        return unclipped_gradient ? *unclipped_gradient : current_gradient;
+    }
 };
 
 class Optimizer {
@@ -59,6 +88,20 @@ public:
     /// Performs one optimizer update using the supplied training context.
     /// </summary>
     virtual TrainingStepResult step(OptimizerContext& context) = 0;
+
+    const OptimizerProperties& properties() const noexcept { return properties_; }
+
+protected:
+    /// Apply to the proposed direction before trial evaluations, decay, or committing state.
+    void mask_direction(NetworkGradients& direction, const NetworkGradients& gradient,
+                        DirectionConvention convention = DirectionConvention::Subtract) const {
+        if (properties_.cautious_epsilon)
+            apply_cautious_mask(direction, gradient, *properties_.cautious_epsilon, convention);
+    }
+
+private:
+    friend class detail::TrackedOptimizer;
+    OptimizerProperties properties_{};
 };
 
 // stores a function that creates a new optimizer instance
@@ -81,6 +124,8 @@ struct OptimizerTraits {
     bool supports_nesterov_momentum{};
     bool supports_dampening{};
     bool supports_decoupled_weight_decay{};
+    bool supports_cautious_masking{};
+    BatchModeSupport batch_modes{};
 
     bool requires_objective_reevaluation() const noexcept {
         return objective_reevaluation != ObjectiveReevaluation::None;
@@ -90,6 +135,14 @@ struct OptimizerTraits {
         return objective_reevaluation == ObjectiveReevaluation::LineSearch;
     }
 };
+
+namespace detail {
+struct RuntimeOptimizerFactory {
+    OptimizerFactory create;
+    std::optional<double> cautious_epsilon{};
+    std::unique_ptr<Optimizer> operator()() const;
+};
+} // namespace detail
 
 /// Keeps the inspectable options and the options used for construction in
 /// one place. Custom optimizers can use this with their own options type.
@@ -107,6 +160,7 @@ public:
     std::unique_ptr<Optimizer> operator()() const { return create_(options_); }
 
 private:
+    friend OptimizerSpec with_cautious(OptimizerSpec, double);
     Options options_;
     Create create_;
 };
@@ -127,14 +181,26 @@ struct OptimizerSpec {
     bool supports_proximal{ false };
     OptimizerTraits traits{};
 
+    bool supports_batch_mode(BatchMode mode) const noexcept;
+    std::optional<double> cautious_epsilon() const noexcept {
+        const auto* runtime = make.target<detail::RuntimeOptimizerFactory>();
+        return runtime ? runtime->cautious_epsilon : std::nullopt;
+    }
+    bool cautious() const noexcept { return cautious_epsilon().has_value(); }
+
     /// Returns the factory's options without creating an optimizer or calling
     /// a schedule. Returns nullptr for another type or an opaque custom factory.
     template<class Options>
     const Options* configuration() const noexcept {
-        const auto* factory = make.target<ConfiguredOptimizerFactory<Options>>();
+        const auto* runtime = make.target<detail::RuntimeOptimizerFactory>();
+        const auto& create = runtime ? runtime->create : make;
+        const auto* factory = create.target<ConfiguredOptimizerFactory<Options>>();
         return factory ? &factory->options() : nullptr;
     }
 };
+
+/// Returns a copy with cautious masking enabled. The original spec is unaffected.
+OptimizerSpec with_cautious(OptimizerSpec optimizer, double epsilon = 1.0);
 
 using LearningRateSchedule =
 std::function<double(std::size_t update_index)>;
@@ -350,12 +416,6 @@ namespace Optimizers {
     extern const OptimizerSpec LBFGS;
 }
 
-enum class BatchMode {
-    FullBatch,
-    MiniBatch,
-    Stochastic
-};
-
 enum class TrainingStopReason {
     NotStarted,
     MaxIterations,
@@ -370,7 +430,7 @@ enum class TrainingStopReason {
 /// <para>Batch Size : Size of Training Batch</para>
 /// <para>Max Iterations (Optional) : Maximum Number of Training Iterations</para>
 /// <para>Max Epochs (Optional, Default 1) : Maxmimum Number of Training Epochs (Full Passes Through Dataset)</para>
-/// <para>Gradient Tolerance (Optional) : Epsilon for Infinity Norm of Gradient </para>
+/// <para>Gradient Tolerance (Optional) : Threshold for the batch objective gradient L2 norm before clipping.</para>
 /// <para>Parameter Change Tolerance (Optional) : Epsilon for Infinity Norm of Step</para>
 /// <para>Shuffle (Default False) : To Shuffle Dataset or Not</para>
 /// <para>Shuffle Seed (Default 0) : Seed for Shuffling</para>
@@ -394,6 +454,7 @@ struct TrainingConfig {
     bool record_history{ true };
     // Passed through all built-in optimizer, line-search, and HVP evaluations.
     BatchExecutionOptions execution{};
+    GradientClipping gradient_clipping{};
 };
 
 /// <summary>
@@ -404,9 +465,9 @@ struct TrainingConfig {
 /// <para>Steps: Number of steps taken</para>
 /// <para>Initial Loss: The initial loss</para>
 /// <para>Final Loss: The final loss after training</para>
-/// <para>Final Gradient Norm: The infinity norm of the gradient vector</para>
+/// <para>Final Gradient Norm: The L2 norm of the last batch gradient, measured before clipping.</para>
 /// <para>Final Parameter Change: The final change in parameter</para>
-/// <para>Losses: Vector of doubles of actual individual losses, size of [ToDo]</para>
+/// <para>Losses: One post-update batch loss per accepted step when history is enabled.</para>
 /// <para>Gradient Norms: Vector of the Gradient Norms</para>
 /// <para>Parameter Changes: Vector of the Parameter Changes</para>
 /// </summary>
@@ -425,6 +486,8 @@ struct TrainingReport {
     std::vector<double> losses;
     std::vector<double> gradient_norms;
     std::vector<double> parameter_changes;
+    OptimizerProperties optimizer_properties{};
+    std::vector<std::optional<double>> step_sizes;
 };
 
 /// <summary>

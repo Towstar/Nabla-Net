@@ -6,6 +6,10 @@ breaking changes.
 
 ## Unreleased
 
+- Added global and group gradient clipping, applied after batch reduction.
+  Every built-in supports cautious direction masking, including the existing
+  CAdamW entry point. Optimizers expose batching capabilities, active cautious
+  settings, accepted step sizes, batch sizes, and completed update counts.
 - Unified plain, classical-momentum, and Nesterov SGD. Optimizer specifications
   expose their step requirements, supported features, and configured options.
 - Shared input validation across networks, objectives, optimizers, and training

@@ -8,8 +8,14 @@ int main()
     const auto l2 = nablanet::make_lp_norm(2.0);
     const auto sgd = nablanet::make_sgd();
     const auto* options = sgd.configuration<nablanet::SGDOptions>();
+    auto gradient = nablanet::make_zero_gradients_like(network);
+    gradient.layers[0].weights[0] = 4.0;
+    nablanet::clip_gradients(gradient, {{.max_norm = 2.0}, {}});
+    const auto cautious = nablanet::with_cautious(sgd);
     return sgd.traits.supports_nesterov_momentum && options &&
         options->momentum_mode == nablanet::MomentumMode::None &&
+        gradient.layers[0].weights[0] == 2.0 && cautious.make()->properties().cautious &&
+        cautious.supports_batch_mode(nablanet::BatchMode::MiniBatch) &&
         nablanet::parameter_count(network) == 2 &&
         nablanet::network_norm(network, l2) == 5.0 &&
         nablanet::vector_norm({ 3.0, 4.0 }, l2) == 5.0 &&

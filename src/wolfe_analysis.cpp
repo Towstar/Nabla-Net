@@ -57,26 +57,41 @@ NetworkDirection make_negative_gradient_direction(const NetworkGradients& gradie
 	return neg_grad;
 }
 
-double downhill_cosine(const NetworkGradients& gradient, const NetworkDirection& direction){
-	double numerator = -1 * network_vector_dot(gradient, direction);
-    double grad_norm = gradient_l2_norm(gradient);
-    double direction_norm = gradient_l2_norm(direction);
-	if (grad_norm <= 0 || direction_norm <= 0)
-		throw std::invalid_argument("Gradient or direction L2 norm is zero or negative, cannot compute downhill cosine");
-    double denominator = grad_norm * direction_norm;
-	double fraction = std::isfinite(denominator) ? numerator / denominator :
-        throw std::invalid_argument("||gradient|| * ||denominator|| is not finite");
-	fraction = std::isfinite(fraction) ? fraction : throw std::invalid_argument("Downhill cosine is not finite");
-	fraction = std::clamp(fraction, -1.0, 1.0);
-    return fraction;
+namespace {
+// The raw objective derivative can be much larger than a clipped direction.
+// Normalize each operand independently before computing its angle.
+std::optional<double> direction_cosine(const NetworkGradients& gradient, const NetworkDirection& direction) {
+    detail::require_gradient_shape(direction, gradient);
+    const double g_scale = maximum_absolute_gradient(gradient);
+    const double d_scale = maximum_absolute_gradient(direction);
+    if (g_scale == 0.0 || d_scale == 0.0) return std::nullopt;
+    double dot = 0.0, g_square = 0.0, d_square = 0.0;
+    for (std::size_t l = 0; l < gradient.layers.size(); ++l) {
+        for (auto member : {&LayerGradients::weights, &LayerGradients::biases}) {
+            const auto& g_block = gradient.layers[l].*member;
+            const auto& d_block = direction.layers[l].*member;
+            for (std::size_t i = 0; i < g_block.size(); ++i) {
+                const double g = g_block[i] / g_scale;
+                const double d = d_block[i] / d_scale;
+                dot += g * d;
+                g_square += g * g;
+                d_square += d * d;
+            }
+        }
+    }
+    return std::clamp(-dot / std::sqrt(g_square * d_square), -1.0, 1.0);
+}
+} // namespace
+
+double downhill_cosine(const NetworkGradients& gradient, const NetworkDirection& direction) {
+    const auto cosine = direction_cosine(gradient, direction);
+    if (!cosine) throw std::invalid_argument("Downhill cosine requires a nonzero gradient and direction.");
+    return *cosine;
 }
 
 bool is_downhill_direction(const NetworkGradients& gradient, const NetworkDirection& direction, const double minimum_cosine){
-    if (gradient_l2_norm(gradient) == 0.0 || gradient_l2_norm(direction) == 0.0) {
-        return false;
-    }
-    double downhill_cos = downhill_cosine(gradient, direction);
-    return downhill_cos > minimum_cosine;
+    const auto cosine = direction_cosine(gradient, direction);
+    return cosine && *cosine > minimum_cosine;
 }
 
 bool wolfe_parameters_are_valid(const WolfeParameters& params) noexcept {

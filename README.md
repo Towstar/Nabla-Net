@@ -181,6 +181,99 @@ their factory in `ConfiguredOptimizerFactory<MyOptions>` to expose their
 own options. Traits describe the optimizer step. The trainer also computes
 gradients for its reports and stopping conditions.
 
+## Clipping and cautious updates
+
+Clipping bounds the batch gradient. Cautious masking acts later, on the
+optimizer's proposed direction. Both are optional. For example, this run
+uses cautious AdamW with a global L2 bound and a tighter bound on the first
+layer's weights.
+
+```cpp
+using namespace nablanet;
+
+TrainingConfig config;
+config.batch_mode = BatchMode::MiniBatch;
+config.batch_size = 32;
+config.gradient_clipping.global = {.max_value = 2.0, .max_norm = 1.0};
+config.gradient_clipping.groups.push_back({
+    {{0, ParameterKind::Weights}}, {.max_norm = 0.25}
+});
+
+const auto optimizer = with_cautious(make_adamw());
+const auto report = train(network, dataset, optimizer, config, objective);
+const auto& state = report.optimizer_properties;
+// state.cautious, state.batch_mode, state.batch_size, state.current_step_size
+```
+
+Each update uses this order.
+
+1. Accumulate the samples in the selected batch, average their data gradients,
+   and add the objective's regularization gradient once. Gradient-tolerance
+   stopping uses the L2 norm at this point.
+2. Clamp each coordinate to the global absolute-value limit. Within each group,
+   apply its value limit, then rescale all its coordinates together to satisfy
+   its L2 bound. Apply the global L2 bound last, across every weight and bias.
+3. The optimizer uses the transformed gradient to construct its direction,
+   including any momentum, moments, preconditioning, or Newton-CG solve.
+   If cautious mode is enabled, mask the direction before selecting or applying
+   the step size. The optimizer commits its pending state on an accepted update.
+4. Apply the scaled direction. AdamW applies decoupled decay to the resulting
+   weights and, if configured, biases. The trainer then applies any proximal
+   regularizer once using the accepted step size and records the resulting loss.
+
+A group can combine weight and bias blocks from several zero-indexed layers.
+Blocks must be disjoint. Unlisted blocks receive the global limits. An omitted
+limit is disabled. A limit of zero sets the selected coordinates to zero. Limits must be
+finite and nonnegative. For a manually accumulated gradient, call
+`clip_gradients(gradient, limits)` once after the final reduction.
+
+The cautious rule keeps coordinates where a proposed move strictly descends
+along the current gradient coordinate. For a direction subtracted from the
+parameters, the signs must agree. A zero gradient or direction is inactive.
+Survivors are multiplied by `N / (active + epsilon)`, counting all weights
+and biases together. The positive `epsilon` defaults to `1.0`. This scales
+even a fully active direction by `N / (N + epsilon)`. With zero survivors,
+the direction is zero. Momentum and moments still use every clipped gradient
+coordinate. Decay and proximal terms can still move a masked coordinate.
+`make_cadamw()` retains its name, options, and behavior and uses this same rule.
+
+L-BFGS and Newton-CG search along the masked direction. Wolfe slopes use the
+true objective gradients at the original and trial points. L-BFGS forms secant
+pairs from accepted displacements and true gradient differences. Newton-CG uses
+the clipped gradient as its right-hand side and the objective's actual HVP.
+The training report records the raw pre-update L2 norm when clipping is enabled.
+A raw norm larger than a `double` can represent is reported as positive infinity.
+
+### Capabilities, configuration, and accepted steps
+
+| Question | Query |
+| --- | --- |
+| Can this method use cautious masking or a given batch mode? | `spec.traits.supports_cautious_masking`, `spec.supports_batch_mode(mode)` |
+| Is masking enabled on this spec, and with which epsilon? | `spec.cautious()`, `spec.cautious_epsilon()` |
+| Which mode did training use, and how many samples were in the last accepted batch? | `report.optimizer_properties.batch_mode`, `.batch_size` |
+| What step size actually ran? | `instance->properties().current_step_size` or `report.optimizer_properties.current_step_size` |
+| How many updates succeeded, and which sizes were used? | `instance->properties().completed_steps`, `report.step_sizes` |
+
+The step size is the last accepted scheduled rate or line-search multiplier.
+It is empty before the first update, after reset, and when the last accepted
+custom step supplied no size. Failed attempts preserve the previous accepted
+state. Queries never call a schedule. The report keeps the latest properties
+even when `record_history` is off. With history enabled, it stores one optional
+size per accepted step.
+
+Batch mode comes from `TrainingConfig`. A final one-sample mini-batch still
+reports `MiniBatch` with size one. When stepping manually, supply
+`OptimizerContext::batch_mode` if the mode is known. Reset clears the live
+batch observations while retaining the cautious configuration.
+
+Custom optimizers can declare supported modes through `OptimizerTraits::batch_modes`.
+To support cautious updates, set `supports_cautious_masking` and call the protected
+`mask_direction(direction, context.current_gradient)` before trial evaluation,
+decay, or state commitment. Pass `DirectionConvention::Add` for a displacement
+added to the parameters. `context.objective_gradient()` supplies the derivative
+for line-search tests. The standalone `apply_cautious_mask` is also available
+from `<nablanet/gradient_transforms.hpp>`.
+
 ## Standalone norms
 
 `<nablanet/norms.hpp>` (also included by the umbrella header) provides read-only
