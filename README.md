@@ -181,6 +181,73 @@ their factory in `ConfiguredOptimizerFactory<MyOptions>` to expose their
 own options. Traits describe the optimizer step. The trainer also computes
 gradients for its reports and stopping conditions.
 
+### Live schedules
+
+`instance->schedule(key)` borrows the callable that `step()` uses. Lookup never
+evaluates it. `instance->properties().current_step_size` holds the scalar from
+the last accepted update. An explicit call through the pointer can advance a
+stateful callback and affect later updates. Each built-in instance owns its
+callable objects, and their addresses remain valid across reset until destruction.
+
+```cpp
+using namespace nablanet;
+
+SGDOptions options;
+options.momentum_mode = MomentumMode::Nesterov;
+options.learning_rate_schedule = [](std::size_t i) { return 0.1 / (1.0 + i); };
+options.momentum_schedule = [](std::size_t i) { return i < 10 ? 0.5 : 0.9; };
+auto instance = make_sgd(options).make();
+const LearningRateSchedule* rate = instance->schedule(schedules::learning_rate);
+const Schedule<double>* momentum = instance->schedule(schedules::momentum);
+
+AdamWOptions adamw;
+adamw.weight_decay_schedule = [](std::size_t i) { return i < 10 ? 0.0 : 0.01; };
+auto cautious = with_cautious(make_adamw(adamw)).make();
+const auto* decay = cautious->schedule(schedules::weight_decay);
+```
+
+| Key | Active on | Valid callback result |
+| --- | --- | --- |
+| `schedules::learning_rate` | Scheduled first-order methods | Positive and finite |
+| `schedules::momentum` | Classical or Nesterov SGD with a momentum callback | Classical `[0, 1)`, Nesterov `(0, 1)` |
+| `schedules::weight_decay` | AdamW or CAdamW with a weight-decay callback | Nonnegative and finite |
+
+A coefficient callback overrides its fixed scalar. A fixed coefficient or an
+unsupported key returns `nullptr`. Plain SGD leaves momentum inactive. Wolfe
+methods choose the step by line search and return `nullptr` for the learning-rate
+key. The spec flags `supports_learning_rate_schedule`, `supports_momentum_schedule`,
+and `supports_weight_decay_schedule` describe the method's capabilities.
+
+Built-ins evaluate the learning rate first and then the active coefficient,
+once each per attempted update that reaches them. Both receive the same
+zero-based update index. Nesterov reuses that momentum for the buffer and
+the lookahead term. AdamW applies that decay to the updated weights and any
+enabled biases, including coordinates suppressed by cautious masking. A
+callback exception or invalid value leaves parameters, optimizer buffers,
+the accepted size, and the index intact. A retry uses the same index. Reset
+restarts the index at zero. Callback captures retain their own state.
+
+Custom optimizers can publish a key in a shared header using a distinct tag
+and the full function signature. For example, an integer schedule for a solver's
+iteration budget uses the same lookup as a learning rate. Custom signatures
+can also take inputs such as the current loss.
+
+```cpp
+namespace solver {
+struct IterationBudgetTag;
+inline constexpr nablanet::ScheduleKey<IterationBudgetTag, std::size_t(std::size_t)> iteration_budget{};
+}
+
+// Members of an Optimizer subclass. Its step() calls budget_(update_index).
+nablanet::Schedule<std::size_t> budget_ = [](std::size_t i) { return i < 10 ? 4u : 8u; };
+void query_schedules(nablanet::ScheduleQuery& query) const noexcept override {
+    query.match(solver::iteration_budget, budget_);
+}
+
+// On a live instance, including one returned by make_custom_optimizer.
+const auto* budget = instance->schedule(solver::iteration_budget);
+```
+
 ## Clipping and cautious updates
 
 Clipping bounds the batch gradient. Cautious masking acts later, on the

@@ -6,6 +6,9 @@ breaking changes.
 
 ## Unreleased
 
+- Added typed lookup of live optimizer schedule callables, including custom
+  keys and signatures. SGD momentum and AdamW/CAdamW weight decay now
+  accept per-update schedules alongside the existing scalar options.
 - Added global and group gradient clipping, applied after batch reduction.
   Every built-in supports cautious direction masking, including the existing
   CAdamW entry point. Optimizers expose batching capabilities, active cautious

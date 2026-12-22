@@ -12,9 +12,12 @@ int main()
     gradient.layers[0].weights[0] = 4.0;
     nablanet::clip_gradients(gradient, {{.max_norm = 2.0}, {}});
     const auto cautious = nablanet::with_cautious(sgd);
+    const auto instance = cautious.make();
     return sgd.traits.supports_nesterov_momentum && options &&
         options->momentum_mode == nablanet::MomentumMode::None &&
-        gradient.layers[0].weights[0] == 2.0 && cautious.make()->properties().cautious &&
+        gradient.layers[0].weights[0] == 2.0 && instance->properties().cautious &&
+        instance->schedule(nablanet::schedules::learning_rate) &&
+        !instance->schedule(nablanet::schedules::momentum) &&
         cautious.supports_batch_mode(nablanet::BatchMode::MiniBatch) &&
         nablanet::parameter_count(network) == 2 &&
         nablanet::network_norm(network, l2) == 5.0 &&

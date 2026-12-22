@@ -53,6 +53,10 @@ public:
     }
 
 private:
+    void query_schedules(ScheduleQuery& query) const noexcept override {
+        implementation_->query_schedules(query);
+    }
+
     std::unique_ptr<Optimizer> implementation_;
 };
 
@@ -216,6 +220,13 @@ namespace
         throw std::invalid_argument("Unknown SGD momentum mode.");
     }
 
+    void validate_momentum(double momentum, MomentumMode mode) {
+        if (!(momentum >= 0.0 && momentum < 1.0))
+            throw std::invalid_argument("Momentum must be in [0, 1).");
+        if (mode == MomentumMode::Nesterov && momentum == 0.0)
+            throw std::invalid_argument("Nesterov momentum requires a positive momentum coefficient.");
+    }
+
     class SGDOptimizer final : public Optimizer {
     public:
         explicit SGDOptimizer(SGDOptions options) : options_(std::move(options)) {}
@@ -238,11 +249,16 @@ namespace
             NetworkGradients next_velocity;
             NetworkGradients direction = gradient;
             if (options_.momentum_mode != MomentumMode::None) {
-                next_velocity = scaled_gradient(velocity_, options_.momentum);
+                double momentum = options_.momentum;
+                if (options_.momentum_schedule) {
+                    momentum = options_.momentum_schedule(update_index_);
+                    validate_momentum(momentum, options_.momentum_mode);
+                }
+                next_velocity = scaled_gradient(velocity_, momentum);
                 const double gradient_weight = update_index_ == 0 ? 1.0 : 1.0 - options_.dampening;
                 add_scaled(next_velocity, gradient, gradient_weight);
                 if (options_.momentum_mode == MomentumMode::Nesterov) {
-                    add_scaled(direction, next_velocity, options_.momentum);
+                    add_scaled(direction, next_velocity, momentum);
                 } else {
                     direction = next_velocity;
                 }
@@ -258,6 +274,12 @@ namespace
         }
 
     private:
+        void query_schedules(ScheduleQuery& query) const noexcept override {
+            query.match(schedules::learning_rate, options_.learning_rate_schedule);
+            if (options_.momentum_mode != MomentumMode::None)
+                query.match(schedules::momentum, options_.momentum_schedule);
+        }
+
         SGDOptions options_;
         NetworkGradients velocity_;
         std::size_t update_index_{};
@@ -313,6 +335,10 @@ namespace
         }
 
     private:
+        void query_schedules(ScheduleQuery& query) const noexcept override {
+            query.match(schedules::learning_rate, schedule_);
+        }
+
         LearningRateSchedule schedule_;
         double epsilon_;
         std::optional<double> decay_;
@@ -329,7 +355,8 @@ namespace
             : options_(std::move(options)), name_("AdamW") {}
         explicit AdamOptimizer(CAdamWOptions options)
             : options_{std::move(options.learning_rate_schedule), options.beta1, options.beta2, options.epsilon,
-                       options.weight_decay, options.decay_biases}, name_("CAdamW") {}
+                       options.weight_decay, options.decay_biases, std::move(options.weight_decay_schedule)},
+              name_("CAdamW") {}
 
         const char* name() const noexcept override { return name_; }
 
@@ -345,6 +372,11 @@ namespace
             validate_step_context(context);
             detail::require_gradient_shape(first_moment_, context.network);
             const double rate = scheduled_rate(options_.learning_rate_schedule, update_index_);
+            double decay = options_.weight_decay;
+            if (options_.weight_decay_schedule) {
+                decay = options_.weight_decay_schedule(update_index_);
+                detail::require_nonnegative(decay, "Weight decay");
+            }
             const double correction1 = 1.0 - std::pow(options_.beta1, update_index_ + 1);
             const double correction2 = 1.0 - std::pow(options_.beta2, update_index_ + 1);
             auto next_first = first_moment_;
@@ -357,7 +389,7 @@ namespace
                 return (first / correction1) / (std::sqrt(second / correction2) + options_.epsilon);
             }, next_first, next_second);
             mask_direction(direction, context.current_gradient);
-            MLP candidate = scheduled_candidate(context.network, direction, rate, options_.weight_decay, options_.decay_biases);
+            MLP candidate = scheduled_candidate(context.network, direction, rate, decay, options_.decay_biases);
             auto result = evaluate_scheduled_update(context, candidate, rate);
             context.network = std::move(candidate);
             first_moment_ = std::move(next_first);
@@ -367,6 +399,11 @@ namespace
         }
 
     private:
+        void query_schedules(ScheduleQuery& query) const noexcept override {
+            query.match(schedules::learning_rate, options_.learning_rate_schedule);
+            query.match(schedules::weight_decay, options_.weight_decay_schedule);
+        }
+
         AdamWOptions options_;
         const char* name_;
         NetworkGradients first_moment_;
@@ -665,31 +702,39 @@ namespace
         };
         return make_custom_optimizer(name, requirement, std::move(factory), supports_proximal, traits);
     }
+
+    template<class Options>
+    OptimizerSpec adamw_spec(const char* name, Options options) {
+        validate_adam_options(options);
+        if (!options.weight_decay_schedule) detail::require_nonnegative(options.weight_decay, "Weight decay");
+        auto traits = scheduled_traits;
+        traits.supports_decoupled_weight_decay = true;
+        traits.supports_weight_decay_schedule = true;
+        return make_builtin<AdamOptimizer>(name, std::move(options),
+            OptimizerRequirement::MiniBatchCompatible, true, traits);
+    }
 }
 
 OptimizerSpec make_sgd(SGDOptions options) {
     const char* name = sgd_name(options.momentum_mode);
     require_schedule(options.learning_rate_schedule);
-    if (!(options.momentum >= 0.0 && options.momentum < 1.0)) {
-        throw std::invalid_argument("Momentum must be in [0, 1).");
-    }
+    if (!options.momentum_schedule) validate_momentum(options.momentum, options.momentum_mode);
     detail::require_closed_unit_interval(options.dampening, "Dampening");
     if (options.momentum_mode != MomentumMode::Classical && options.dampening != 0.0) {
         throw std::invalid_argument("Nonzero dampening requires classical momentum.");
-    }
-    if (options.momentum_mode == MomentumMode::Nesterov && options.momentum == 0.0) {
-        throw std::invalid_argument("Nesterov momentum requires a positive momentum coefficient.");
     }
     auto traits = scheduled_traits;
     traits.supports_classical_momentum = true;
     traits.supports_nesterov_momentum = true;
     traits.supports_dampening = true;
+    traits.supports_momentum_schedule = true;
     return make_builtin<SGDOptimizer>(name, std::move(options),
         OptimizerRequirement::MiniBatchCompatible, true, traits);
 }
 
 OptimizerSpec make_momentum_sgd(MomentumSGDOptions options) {
-    return make_sgd({std::move(options.learning_rate_schedule), MomentumMode::Classical, options.momentum});
+    return make_sgd({std::move(options.learning_rate_schedule), MomentumMode::Classical,
+                     options.momentum, 0.0, std::move(options.momentum_schedule)});
 }
 
 OptimizerSpec make_adagrad(AdaGradOptions options) {
@@ -714,22 +759,12 @@ OptimizerSpec make_adam(AdamOptions options) {
 }
 
 OptimizerSpec make_adamw(AdamWOptions options) {
-    validate_adam_options(options);
-    detail::require_nonnegative(options.weight_decay, "Weight decay");
-    auto traits = scheduled_traits;
-    traits.supports_decoupled_weight_decay = true;
-    return make_builtin<AdamOptimizer>("AdamW", std::move(options),
-        OptimizerRequirement::MiniBatchCompatible, true, traits);
+    return adamw_spec("AdamW", std::move(options));
 }
 
 OptimizerSpec make_cadamw(CAdamWOptions options) {
-    validate_adam_options(options);
-    detail::require_nonnegative(options.weight_decay, "Weight decay");
-    auto traits = scheduled_traits;
-    traits.supports_decoupled_weight_decay = true;
     const double epsilon = options.cautious_epsilon;
-    return with_cautious(make_builtin<AdamOptimizer>("CAdamW", std::move(options),
-        OptimizerRequirement::MiniBatchCompatible, true, traits), epsilon);
+    return with_cautious(adamw_spec("CAdamW", std::move(options)), epsilon);
 }
 
 OptimizerSpec make_newton_cg(NewtonCGOptions options) {

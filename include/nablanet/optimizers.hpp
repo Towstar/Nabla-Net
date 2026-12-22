@@ -13,6 +13,7 @@
 
 #include "gradient_transforms.hpp"
 #include "objective_functions.hpp"
+#include "schedules.hpp"
 
 namespace nablanet {
 
@@ -91,7 +92,19 @@ public:
 
     const OptimizerProperties& properties() const noexcept { return properties_; }
 
+    /// Borrows the live callback without evaluating it. A missing or inactive
+    /// schedule returns nullptr. Built-in references remain valid across reset.
+    template<class Tag, class Signature>
+    [[nodiscard]] const std::function<Signature>* schedule(ScheduleKey<Tag, Signature> key) const noexcept {
+        ScheduleQuery query(typeid(key));
+        query_schedules(query);
+        return static_cast<const std::function<Signature>*>(query.callback_);
+    }
+
 protected:
+    /// Match each active key with the same stored callable used for updates.
+    virtual void query_schedules(ScheduleQuery&) const noexcept {}
+
     /// Apply to the proposed direction before trial evaluations, decay, or committing state.
     void mask_direction(NetworkGradients& direction, const NetworkGradients& gradient,
                         DirectionConvention convention = DirectionConvention::Subtract) const {
@@ -126,6 +139,8 @@ struct OptimizerTraits {
     bool supports_decoupled_weight_decay{};
     bool supports_cautious_masking{};
     BatchModeSupport batch_modes{};
+    bool supports_momentum_schedule{};
+    bool supports_weight_decay_schedule{};
 
     bool requires_objective_reevaluation() const noexcept {
         return objective_reevaluation != ObjectiveReevaluation::None;
@@ -202,9 +217,6 @@ struct OptimizerSpec {
 /// Returns a copy with cautious masking enabled. The original spec is unaffected.
 OptimizerSpec with_cautious(OptimizerSpec optimizer, double epsilon = 1.0);
 
-using LearningRateSchedule =
-std::function<double(std::size_t update_index)>;
-
 enum class MomentumMode { None, Classical, Nesterov };
 
 /// With momentum, the first buffer is the full gradient. Subsequent buffers
@@ -219,6 +231,7 @@ struct SGDOptions {
     MomentumMode momentum_mode{MomentumMode::None};
     double momentum{0.5};  // Used by Classical and Nesterov.
     double dampening{0.0}; // [0, 1] for Classical. Must be zero otherwise.
+    Schedule<double> momentum_schedule{}; // Overrides momentum for active momentum modes.
 };
 
 /// <summary>
@@ -234,6 +247,7 @@ struct MomentumSGDOptions {
     };
 
     double momentum{ 0.5 };
+    Schedule<double> momentum_schedule{};
 };
 
 /// <summary>
@@ -305,6 +319,7 @@ struct AdamWOptions {
 
     double weight_decay{ 0.01 };
     bool decay_biases{ false };
+    Schedule<double> weight_decay_schedule{}; // Overrides weight_decay when supplied.
 };
 
 /// <summary>
@@ -330,6 +345,7 @@ struct CAdamWOptions {
     double weight_decay{ 0.01 };
     bool decay_biases{ false };
     double cautious_epsilon{ 1.0 };
+    Schedule<double> weight_decay_schedule{};
 };
 
 /// Selects how L-BFGS handles an Armijo-only line-search result.
