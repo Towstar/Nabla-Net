@@ -1,6 +1,7 @@
 #include <nablanet/nablanet.hpp>
 
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -170,8 +171,9 @@ void test_line_search() {
 class CustomDirection final : public Optimizer {
 public:
     const char* name() const noexcept override { return "Custom"; }
-    void reset(const MLP&) override {}
-    TrainingStepResult step(OptimizerContext& ctx) override {
+private:
+    void reset_impl(const MLP& network) override { validate_network(network); }
+    TrainingStepResult step_impl(OptimizerContext& ctx) override {
         auto direction = ctx.current_gradient;
         direction.layers[0].weights[0] *= -1;
         mask_direction(direction, ctx.current_gradient);
@@ -181,6 +183,105 @@ public:
         return result; // Custom methods may omit an effective size.
     }
 };
+
+void test_direct_optimizer() {
+    CustomDirection optimizer;
+    auto network = linear();
+    optimizer.reset(network);
+    OptimizerContext ctx{network, sample, mse, 1, objective_gradients(network, sample, mse)};
+    ctx.batch_mode = BatchMode::Stochastic;
+    const auto& state = optimizer.properties();
+    optimizer.step(ctx);
+    check(state.completed_steps == 1 && state.batch_mode == BatchMode::Stochastic && state.batch_size == 1,
+          "Directly constructed optimizer did not publish its step");
+    try {
+        optimizer.reset(MLP{});
+        throw std::runtime_error("Expected reset failure");
+    } catch (const std::invalid_argument&) {}
+    check(state.completed_steps == 1 && state.batch_size == 1, "Failed reset discarded accepted observations");
+    optimizer.reset(network);
+    check(state.completed_steps == 0 && !state.batch_mode && !state.batch_size, "Direct reset retained observations");
+}
+
+void test_original_optimizer_overrides() {
+    // This class uses the public virtual signatures from before the introduction
+    // of reset_impl/step_impl. It must see the same state as its caller.
+    struct Original final : Optimizer {
+        const char* name() const noexcept override { return "Original"; }
+        void reset(const MLP& network) override { validate_network(network); }
+        TrainingStepResult step(OptimizerContext& ctx) override {
+            if (ctx.batch.empty()) throw std::invalid_argument("No batch");
+            TrainingStepResult result;
+            result.updated = ctx.current_loss > 0;
+            result.new_loss = ctx.current_loss;
+            const auto index = properties().completed_steps;
+            result.effective_step_size = 0.25 / (1 + index);
+            result.record_schedule_value(schedules::learning_rate, *result.effective_step_size);
+            return result;
+        }
+    };
+
+    auto network = linear();
+    OptimizerContext ctx{network, sample, mse, 1, objective_gradients(network, sample, mse)};
+    ctx.batch_mode = BatchMode::Stochastic;
+    Original original;
+    original.reset(network);
+    check(original.step(ctx).updated, "Original concrete calls must still work");
+    Optimizer& base = original;
+    void (Optimizer::*reset)(const MLP&) = &Optimizer::reset;
+    (base.*reset)(network);
+    const auto& live = base.properties();
+    check(std::invoke(&Optimizer::step, base, ctx).updated && live.completed_steps == 1 &&
+          live.current_step_size == 0.25 && live.batch_mode == BatchMode::Stochastic && live.batch_size == 1,
+          "Original step was not recorded once");
+    ctx.current_loss = 0;
+    check(!base.step(ctx).updated && live.completed_steps == 1 && live.current_step_size == 0.25,
+          "Rejected original step changed observations");
+    try {
+        const Dataset empty;
+        OptimizerContext invalid{network, empty, mse, 1, {}};
+        base.step(invalid);
+        throw std::runtime_error("Original step exception was swallowed");
+    } catch (const std::invalid_argument&) {}
+    try {
+        base.reset(MLP{});
+        throw std::runtime_error("Original reset exception was swallowed");
+    } catch (const std::invalid_argument&) {}
+    ctx.current_loss = 1;
+    check(base.step(ctx).updated && live.completed_steps == 2 && live.current_step_size == 0.125,
+          "Retry after original override failure used the wrong index");
+    base.reset(network);
+    check(!live.completed_steps && !live.current_step_size && !live.last_schedule_value(schedules::learning_rate),
+          "Original reset retained accepted values");
+
+    const auto spec = make_custom_optimizer("Original", OptimizerRequirement::MiniBatchCompatible,
+        [] { return std::make_unique<Original>(); });
+    TrainingConfig config;
+    config.max_iterations = 2;
+    config.max_epochs = 3;
+    const auto report = train(network, sample, spec, config, mse);
+    const auto* rate = report.optimizer_properties.last_schedule_value(schedules::learning_rate);
+    check(report.stop_reason == TrainingStopReason::MaxIterations && report.steps == 2 &&
+          report.step_sizes.size() == 2 && report.step_sizes[0] == 0.25 && report.step_sizes[1] == 0.125 &&
+          rate && *rate == 0.125, "Original optimizer lost accepted steps during training");
+}
+
+void test_missing_optimizer_hooks() {
+    struct Incomplete final : Optimizer {
+        const char* name() const noexcept override { return "Incomplete"; }
+    } instance;
+    auto network = linear();
+    OptimizerContext ctx{network, sample, mse, 1, objective_gradients(network, sample, mse)};
+    try {
+        instance.reset(network);
+        throw std::runtime_error("Missing reset hook silently accepted");
+    } catch (const std::logic_error&) {}
+    try {
+        instance.step(ctx);
+        throw std::runtime_error("Missing step hook silently accepted");
+    } catch (const std::logic_error&) {}
+    check(instance.properties().completed_steps == 0, "Missing hooks changed accepted state");
+}
 
 void test_custom_policy() {
     OptimizerTraits traits;
@@ -251,6 +352,33 @@ void test_zero_masked_search_direction() {
               !report.optimizer_properties.current_step_size, "A zero search direction must stop before a trial");
     }
 }
+
+void test_lbfgs_restart_preserves_count() {
+    auto network = linear();
+    const Dataset batch{{{1}, {1.5}}, {{3}, {0.5}}};
+    LBFGSOptions options;
+    options.line_search.maximum_step = 0.25;
+    auto optimizer = make_lbfgs(options).make();
+    optimizer->reset(network);
+    const auto update = [&](ParameterKind disabled) {
+        const auto raw = objective_gradients(network, batch, mse);
+        OptimizerContext ctx{network, batch, mse, objective_loss(network, batch, mse), raw, {}, BatchMode::FullBatch, &raw};
+        GradientClipping clip;
+        clip.groups.push_back({{{0, disabled}}, {.max_value = 0}});
+        clip_gradients(ctx.current_gradient, clip);
+        check(optimizer->step(ctx).updated, "Expected a Wolfe update");
+    };
+    // The first secant pair is s=(0,0.5), y=(2,1). Applying its inverse
+    // approximation to (1,0) gives (0.1,-0.2), uphill for the true (-1,-1)
+    // gradient. The solver must restart from (1,0) without resetting the run.
+    update(ParameterKind::Weights);
+    update(ParameterKind::Biases);
+    // Along the restarted direction the loss is 0.5 - a + 5a^2, so the
+    // initial trial at a=0.25 increases the loss. Backtracking accepts 0.125.
+    near(network.layers[0].weights[0], 0.125, "Restarted weight displacement");
+    near(network.layers[0].biases[0], 0.5, "Restarted bias displacement");
+    check(optimizer->properties().completed_steps == 2, "L-BFGS history restart erased accepted steps");
+}
 } // namespace
 
 int main() {
@@ -262,7 +390,11 @@ int main() {
         test_line_search();
         test_large_raw_wolfe_derivative();
         test_clipped_secant_pair();
+        test_lbfgs_restart_preserves_count();
         test_zero_masked_search_direction();
+        test_direct_optimizer();
+        test_original_optimizer_overrides();
+        test_missing_optimizer_hooks();
         test_custom_policy();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

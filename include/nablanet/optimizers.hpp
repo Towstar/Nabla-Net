@@ -57,7 +57,7 @@ struct OptimizerProperties {
 };
 
 struct OptimizerSpec;
-namespace detail { class TrackedOptimizer; }
+namespace detail { struct CautiousFactory; }
 
 /// <summary>
 /// Direct data members of <c>OptimizerContext</c>:
@@ -84,7 +84,41 @@ struct OptimizerContext {
     }
 };
 
-class Optimizer {
+class Optimizer;
+
+namespace detail {
+
+// Keep the original virtual signatures available to existing subclasses.
+// New subclasses override the _impl hooks instead. The defaults dispatch
+// to the original virtuals without going back through the public entry points.
+class OptimizerHooks {
+protected:
+    virtual void reset_impl(const MLP& network) { reset(network); }
+    virtual TrainingStepResult step_impl(OptimizerContext& context) { return step(context); }
+
+private:
+    virtual void reset(const MLP&) {
+        throw std::logic_error("Optimizer must implement reset_impl or reset.");
+    }
+    virtual TrainingStepResult step(OptimizerContext&) {
+        throw std::logic_error("Optimizer must implement step_impl or step.");
+    }
+};
+
+// A separate name scope lets Optimizer expose nonvirtual calls with the
+// same signatures as the old overrides. This base is public for member
+// pointers like &Optimizer::step, but only Optimizer can construct it.
+class OptimizerCalls {
+    friend class nablanet::Optimizer;
+    OptimizerCalls() = default;
+    ~OptimizerCalls() = default;
+    void reset(const MLP& network);
+    TrainingStepResult step(OptimizerContext& context);
+};
+
+} // namespace detail
+
+class Optimizer : private detail::OptimizerHooks, public detail::OptimizerCalls {
 public:
     /// <summary>
     /// Destroys an optimizer through its polymorphic interface.
@@ -96,15 +130,11 @@ public:
     /// </summary>
     virtual const char* name() const noexcept = 0;
 
-    /// <summary>
-    /// Resets state for a new network or training run.
-    /// </summary>
-    virtual void reset(const MLP& network) = 0;
+    /// Reset algorithm state, then clear observations while retaining configuration.
+    using detail::OptimizerCalls::reset;
 
-    /// <summary>
-    /// Performs one optimizer update using the supplied training context.
-    /// </summary>
-    virtual TrainingStepResult step(OptimizerContext& context) = 0;
+    /// Publish the result only when the algorithm accepts the update.
+    using detail::OptimizerCalls::step;
 
     const OptimizerProperties& properties() const noexcept { return properties_; }
 
@@ -118,6 +148,11 @@ public:
     }
 
 protected:
+    /// Implement algorithm-specific state and updates here. During step_impl,
+    /// properties().completed_steps is the zero-based index of this attempt.
+    using detail::OptimizerHooks::reset_impl;
+    using detail::OptimizerHooks::step_impl;
+
     /// Match each active key with the same stored callable used for updates.
     virtual void query_schedules(ScheduleQuery&) const noexcept {}
 
@@ -129,7 +164,8 @@ protected:
     }
 
 private:
-    friend class detail::TrackedOptimizer;
+    friend class detail::OptimizerCalls;
+    friend struct detail::CautiousFactory;
     OptimizerProperties properties_{};
 };
 
@@ -168,9 +204,10 @@ struct OptimizerTraits {
 };
 
 namespace detail {
-struct RuntimeOptimizerFactory {
+// Only cautious specs need to set a policy on the freshly created optimizer.
+struct CautiousFactory {
     OptimizerFactory create;
-    std::optional<double> cautious_epsilon{};
+    double epsilon;
     std::unique_ptr<Optimizer> operator()() const;
 };
 } // namespace detail
@@ -214,8 +251,8 @@ struct OptimizerSpec {
 
     bool supports_batch_mode(BatchMode mode) const noexcept;
     std::optional<double> cautious_epsilon() const noexcept {
-        const auto* runtime = make.target<detail::RuntimeOptimizerFactory>();
-        return runtime ? runtime->cautious_epsilon : std::nullopt;
+        if (const auto* factory = make.target<detail::CautiousFactory>()) return factory->epsilon;
+        return std::nullopt;
     }
     bool cautious() const noexcept { return cautious_epsilon().has_value(); }
 
@@ -223,8 +260,8 @@ struct OptimizerSpec {
     /// a schedule. Returns nullptr for another type or an opaque custom factory.
     template<class Options>
     const Options* configuration() const noexcept {
-        const auto* runtime = make.target<detail::RuntimeOptimizerFactory>();
-        const auto& create = runtime ? runtime->create : make;
+        const auto* policy = make.target<detail::CautiousFactory>();
+        const auto& create = policy ? policy->create : make;
         const auto* factory = create.target<ConfiguredOptimizerFactory<Options>>();
         return factory ? &factory->options() : nullptr;
     }
@@ -457,6 +494,8 @@ enum class TrainingStopReason {
     OptimizerStopped
 };
 
+class TrainingObserver;
+
 /// <summary>
 /// <para>BatchMode : FullBatch, MiniBatch, or Stochastic</para>
 /// <para>Batch Size : Size of Training Batch</para>
@@ -487,6 +526,8 @@ struct TrainingConfig {
     // Passed through all built-in optimizer, line-search, and HVP evaluations.
     BatchExecutionOptions execution{};
     GradientClipping gradient_clipping{};
+    // Optional, borrowed for the synchronous duration of train(). See train.hpp.
+    TrainingObserver* observer{};
 };
 
 /// <summary>

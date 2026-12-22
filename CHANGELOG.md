@@ -6,6 +6,14 @@ breaking changes.
 
 ## Unreleased
 
+- Optimizers manage accepted-step properties and schedule indices directly.
+  Existing `reset` and `step` overrides remain supported. New subclasses can
+  implement `reset_impl` and `step_impl` for automatic tracking on direct calls.
+- Added `cmake -P cmake/CheckCompilers.cmake` for GCC, Clang and Windows MSVC
+  builds, tests and installed-package checks locally and in CI. Set
+  `-DRUN_TESTS=OFF` before `-P` to compile and link without running tests.
+- Added optional `TrainingObserver` callbacks for training and optimizer
+  attempts, including early stops and rejected updates, independent of history.
 - Optimizer properties and training reports expose the momentum and weight
   decay used by the last accepted step. Custom optimizers can report values
   under typed schedule keys for lookup without evaluating their callbacks.

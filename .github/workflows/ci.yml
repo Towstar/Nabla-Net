@@ -14,30 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure
-        run: >-
-          cmake -S . -B build -G "Visual Studio 18 2026" -A x64
-          -DBUILD_TESTING=ON -DNABLANET_BUILD_EXAMPLES=ON
-
-      - name: Build
-        run: cmake --build build --config Release --parallel
-
-      - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
-
-      - name: Install
-        run: cmake --install build --config Release --prefix "$PWD/install"
-
-      - name: Build installed CMake consumer
-        run: >-
-          cmake -S tests/install_consumer -B install-consumer
-          -G "Visual Studio 18 2026" -A x64
-          -DCMAKE_PREFIX_PATH="$PWD/install"
-
-      - name: Run installed CMake consumer
-        run: |
-          cmake --build install-consumer --config Release --parallel
-          ./install-consumer/Release/nablanet_install_consumer.exe
+      - name: Test library, examples and installed CMake consumer with MSVC
+        run: cmake -DONLY=msvc -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
 
       - name: Install Conan 2
         run: pipx install conan
@@ -66,23 +44,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure
-        run: >-
-          cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
-          -DBUILD_TESTING=ON -DNABLANET_BUILD_EXAMPLES=ON
-
-      - name: Build and test
-        run: |
-          cmake --build build --parallel
-          ctest --test-dir build --output-on-failure
-
-      - name: Verify installed CMake consumer
-        run: |
-          cmake --install build --prefix "$PWD/install"
-          cmake -S tests/install_consumer -B install-consumer -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_PREFIX_PATH="$PWD/install"
-          cmake --build install-consumer --parallel
-          ./install-consumer/nablanet_install_consumer
+      - name: Check library, examples, tests and installed CMake consumer
+        run: cmake -DONLY=${{ matrix.compiler }} -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
 
       - name: Install Conan 2
         run: pipx install conan

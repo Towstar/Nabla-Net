@@ -38,6 +38,47 @@ void test_clipping_order() {
     near(g.layers[1].weights[0], 2 * global);
 }
 
+void test_value_modes() {
+    NetworkGradients original{{{{-4, 8}, {2}}}};
+    auto g = original;
+    GradientClipping clip;
+    clip.global.max_value = 5;
+    clip.global.min_value = -2;
+    clip_gradients(g, clip);
+    check(g.layers[0].weights == Values{-2, 5}, "Asymmetric clamp");
+    g = original;
+    clip.global.value_mode = ValueClipMode::Rescale;
+    clip_gradients(g, clip);
+    check(g.layers[0].weights == Values{-2, 4} && g.layers[0].biases[0] == 1, "Negative bound dominates");
+    clip_gradients(g, clip);
+    check(g.layers[0].weights == Values{-2, 4}, "Never scale up");
+    clip.global.min_value.reset();
+    clip.global.max_value = 500;
+    g = {{{{-1000, 250}, {100}}}};
+    clip_gradients(g, clip);
+    check(g.layers[0].weights == Values{-500, 125} && g.layers[0].biases[0] == 50, "Infinity norm");
+    g = original;
+    clip.global = {};
+    clip.groups.push_back({{{0, ParameterKind::Weights}},
+                           {.max_value = 2, .min_value = -3, .value_mode = ValueClipMode::Rescale}});
+    clip_gradients(g, clip);
+    check(g.layers[0].weights == Values{-1, 2} && g.layers[0].biases[0] == 2, "Group rescaling");
+    clip.groups[0].limits.min_value = 0;
+    clip_gradients(g, clip);
+    check(g.layers[0].weights == Values{0, 0}, "Zero lower bound with a negative coordinate");
+    clip.groups.clear();
+    clip.global = {.min_value = -1};
+    g = original;
+    clip_gradients(g, clip);
+    check(g.layers[0].weights == Values{-1, 8}, "Lower bound alone");
+    const double big = std::numeric_limits<double>::max();
+    g = {{{{-big, big / 2}, {0}}}};
+    clip.global = {.max_value = 1e-100, .min_value = -1e-101, .value_mode = ValueClipMode::Rescale};
+    clip_gradients(g, clip);
+    near(g.layers[0].weights[0] / 1e-101, -1);
+    near(g.layers[0].weights[1] / 1e-101, 0.5);
+}
+
 void test_extreme_norms() {
     const double big = std::numeric_limits<double>::max();
     NetworkGradients g{{{{big}, {-big}}}};
@@ -70,6 +111,7 @@ void test_invalid_clipping() {
     for (double limit : {-1.0, std::numeric_limits<double>::infinity(),
                          std::numeric_limits<double>::quiet_NaN()}) {
         reject({{.max_norm = limit}, {}});
+        reject({{.min_value = -limit}, {}});
         reject({{}, {{{{0, ParameterKind::Biases}}, {.max_value = limit}}}});
     }
     GradientClipping clip{{.max_value = 1}, {{{{0, ParameterKind::Weights}}, {.max_norm = 1}}}};
@@ -111,6 +153,7 @@ void test_cautious_mask() {
 int main() {
     try {
         test_clipping_order();
+        test_value_modes();
         test_extreme_norms();
         test_invalid_clipping();
         test_cautious_mask();

@@ -4,6 +4,13 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" NABLANET_VERSION)
 string(STRIP "${NABLANET_VERSION}" NABLANET_VERSION)
 project(NablaNet VERSION ${NABLANET_VERSION} LANGUAGES CXX)
 
+# The contributor checks must actually use the requested compiler family.
+if(DEFINED NABLANET_EXPECT_COMPILER AND
+   NOT CMAKE_CXX_COMPILER_ID STREQUAL NABLANET_EXPECT_COMPILER AND
+   NOT (NABLANET_EXPECT_COMPILER STREQUAL "Clang" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang"))
+    message(FATAL_ERROR "Expected ${NABLANET_EXPECT_COMPILER}, got ${CMAKE_CXX_COMPILER_ID} at ${CMAKE_CXX_COMPILER}")
+endif()
+
 include(GNUInstallDirs)
 include(CTest)
 include(CMakePackageConfigHelpers)
@@ -78,6 +85,7 @@ if(BUILD_TESTING)
     add_nablanet_test(nablanet_test_optimizer_schedules tests/test_optimizer_schedules.cpp Optimizers)
     add_nablanet_test(nablanet_test_gradient_transforms tests/test_gradient_transforms.cpp Optimizers)
     add_nablanet_test(nablanet_test_optimizer_pipeline tests/test_optimizer_pipeline.cpp Optimizers)
+    add_nablanet_test(nablanet_test_training_observer tests/test_training_observer.cpp Training)
     add_nablanet_test(nablanet_test_cadamw tests/test_cadamw.cpp Optimizers)
     add_nablanet_test(nablanet_test_proximal tests/test_proximal.cpp Regularization)
     add_nablanet_test(nablanet_test_regularization tests/test_regularization.cpp Regularization)

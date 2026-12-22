@@ -8,10 +8,16 @@
 
 namespace nablanet {
 
+enum class ValueClipMode { Clamp, Rescale };
+
 struct ClipLimits {
+    // max_value alone implies [-max_value, max_value]. Explicit bounds must
+    // contain zero. A lone min_value leaves the upper end unbounded.
     std::optional<double> max_value{};
-    std::optional<double> max_norm{};
-    bool enabled() const noexcept { return max_value.has_value() || max_norm.has_value(); }
+    std::optional<double> max_norm{}; // L2, always rescaled.
+    std::optional<double> min_value{};
+    ValueClipMode value_mode{ValueClipMode::Clamp};
+    bool enabled() const noexcept { return max_value || min_value || max_norm; }
 };
 
 enum class ParameterKind { Weights, Biases };
@@ -33,7 +39,8 @@ struct GradientClipping {
 };
 
 /// Applies global value, disjoint group value and L2 limits, then global L2.
-/// A zero limit zeros the selected coordinates. Invalid input leaves them intact.
+/// Rescale uses the largest common multiplier in [0,1] satisfying the bounds.
+/// With symmetric bounds this is infinity-norm clipping. Invalid input leaves gradients intact.
 void clip_gradients(NetworkGradients& gradient, const GradientClipping& clipping);
 
 enum class DirectionConvention { Subtract, Add };

@@ -297,8 +297,9 @@ class CustomOptimizer final : public Optimizer {
 public:
     explicit CustomOptimizer(const Trial& trial) : trial_(trial) {}
     const char* name() const noexcept override { return "Custom"; }
-    void reset(const MLP&) override {}
-    TrainingStepResult step(OptimizerContext& ctx) override {
+private:
+    void reset_impl(const MLP&) override {}
+    TrainingStepResult step_impl(OptimizerContext& ctx) override {
         const auto i = properties().completed_steps;
         TrainingStepResult result;
         const auto count = budget_(i, ctx.current_loss);

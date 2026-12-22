@@ -7,17 +7,12 @@
 #include <limits>
 #include <stdexcept>
 
+#include "require_near.hpp"
+
 using namespace nablanet;
+using test_support::require_near;
 
 namespace {
-void require_near(double actual, double expected, double tolerance, const char* message)
-{
-    if (!std::isfinite(actual) || !std::isfinite(expected) ||
-        std::abs(actual - expected) > tolerance) {
-        throw std::runtime_error(message);
-    }
-}
-
 void require_values_near(
     const Values& actual,
     const Values& expected,

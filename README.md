@@ -50,6 +50,38 @@ Focused objective checks are available with:
 ctest --test-dir build -L Objectives --output-on-failure
 ```
 
+### Check multiple compilers
+
+Run these commands from the repository root. The first builds and links
+everything. The second also runs CTest and an application that uses the
+installed library. Tests run by default if you omit `-DRUN_TESTS`.
+
+```sh
+cmake -DRUN_TESTS=OFF -P cmake/CheckCompilers.cmake
+cmake -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+```
+
+The default run requires GCC (Release), Clang (Debug) and Ninja. On Windows
+it also checks MSVC (x64 Release) when the Visual Studio C++ tools are
+detected. Each compiler has its own directory under `build/compilers/`.
+
+Use `-DONLY=msvc`, `-DONLY=gcc` or `-DONLY=clang` to require just one
+compiler. For example, to run the MSVC tests in regular PowerShell with
+Visual Studio or Build Tools and the Desktop development with C++ workload,
+use a CMake version that supports the installed Visual Studio generator.
+
+```powershell
+cmake -DONLY=msvc -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+```
+
+You can supply compiler paths before `-P`. In a Visual Studio Developer
+PowerShell session you can also select `cl.exe` directly using Ninja.
+
+```powershell
+cmake "-DGXX=C:/Tools/bin/g++.exe" "-DCLANGXX=C:/Tools/bin/clang++.exe" -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+cmake -DONLY=msvc "-DMSVC_CXX=$((Get-Command cl.exe).Source)" -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+```
+
 ### Serial performance baseline
 
 With `NABLANET_BUILD_EXAMPLES=ON`, the `nablanet_concurrency_benchmark` target

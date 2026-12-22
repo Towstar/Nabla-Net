@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -14,6 +15,10 @@ using Blocks = std::vector<std::span<double>>;
 
 void check_limits(const ClipLimits& limits) {
     if (limits.max_value) detail::require_nonnegative(*limits.max_value, "Clipping value limit");
+    if (limits.min_value && (!std::isfinite(*limits.min_value) || *limits.min_value > 0))
+        throw std::invalid_argument("Clipping minimum must be finite and nonpositive.");
+    if (limits.value_mode != ValueClipMode::Clamp && limits.value_mode != ValueClipMode::Rescale)
+        throw std::invalid_argument("Unknown value clipping mode.");
     if (limits.max_norm) detail::require_nonnegative(*limits.max_norm, "Clipping norm limit");
 }
 
@@ -38,11 +43,48 @@ struct ScaledSquares {
     }
 };
 
-void clip_value(const Blocks& blocks, const std::optional<double>& limit) {
-    if (!limit) return;
+void clip_value(const Blocks& blocks, const ClipLimits& limits) {
+    if (!limits.min_value && !limits.max_value) return;
+    const double upper = limits.max_value.value_or(std::numeric_limits<double>::max());
+    const double lower = limits.min_value.value_or(-upper);
+    if (limits.value_mode == ValueClipMode::Clamp) {
+        for (auto block : blocks)
+            for (double& value : block)
+                value = std::clamp(value, lower, upper);
+        return;
+    }
+
+    // Compare ratios as mantissa/exponent pairs. A cap divided by an
+    // extreme coordinate can underflow even when the scaled result fits.
+    double fraction = 0.5;
+    int exponent = 1;
+    const auto constrain = [&](double magnitude, double bound) {
+        if (magnitude <= bound) return;
+        int bound_exp, magnitude_exp, ratio_exp;
+        const double ratio = std::frexp(bound, &bound_exp) / std::frexp(magnitude, &magnitude_exp);
+        const double mantissa = std::frexp(ratio, &ratio_exp);
+        const int power = bound_exp - magnitude_exp + ratio_exp;
+        if (bound == 0 || power < exponent || (power == exponent && mantissa < fraction)) {
+            fraction = mantissa;
+            exponent = power;
+        }
+    };
+    double positive = 0, negative = 0;
+    for (auto block : blocks) {
+        for (double value : block) {
+            positive = std::max(positive, value);
+            negative = std::max(negative, -value);
+        }
+    }
+    constrain(positive, upper);
+    if (fraction != 0) constrain(negative, -lower);
+    if (exponent == 1 && fraction != 0) return;
+    const double factor = std::ldexp(fraction, exponent);
     for (auto block : blocks)
-        for (double& value : block)
-            value = std::clamp(value, -*limit, *limit);
+        for (double& value : block) {
+            const double scaled = std::isnormal(factor) ? value * factor : std::ldexp(value * fraction, exponent);
+            value = std::clamp(scaled, lower, upper);
+        }
 }
 
 void clip_norm(const Blocks& blocks, const std::optional<double>& limit) {
@@ -113,9 +155,9 @@ void clip_gradients(NetworkGradients& gradient, const GradientClipping& clipping
             groups[i].emplace_back(block.kind == ParameterKind::Weights ? layer.weights : layer.biases);
         }
     }
-    clip_value(all, clipping.global.max_value);
+    clip_value(all, clipping.global);
     for (std::size_t i = 0; i < groups.size(); ++i) {
-        clip_value(groups[i], clipping.groups[i].limits.max_value);
+        clip_value(groups[i], clipping.groups[i].limits);
         clip_norm(groups[i], clipping.groups[i].limits.max_norm);
     }
     clip_norm(all, clipping.global.max_norm);

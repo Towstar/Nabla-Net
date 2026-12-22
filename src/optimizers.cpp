@@ -15,65 +15,40 @@
 
 namespace nablanet {
 
-namespace detail {
-
-// Observe the step at its acceptance boundary, including for custom factories.
-// Queries never invoke a schedule or run an extra objective evaluation.
-class TrackedOptimizer final : public Optimizer {
-public:
-    TrackedOptimizer(std::unique_ptr<Optimizer> implementation, std::optional<double> epsilon)
-        : implementation_(std::move(implementation)) {
-        set_cautious(epsilon);
-    }
-
-    void set_cautious(std::optional<double> epsilon) {
-        properties_.cautious = epsilon.has_value();
-        properties_.cautious_epsilon = epsilon;
-        implementation_->properties_ = properties_;
-    }
-
-    const char* name() const noexcept override { return implementation_->name(); }
-
-    void reset(const MLP& network) override {
-        implementation_->reset(network);
-        properties_ = {properties_.cautious, properties_.cautious_epsilon};
-        implementation_->properties_ = properties_;
-    }
-
-    TrainingStepResult step(OptimizerContext& context) override {
-        auto result = implementation_->step(context);
-        if (result.updated) {
-            properties_.batch_mode = context.batch_mode;
-            properties_.batch_size = context.batch.size();
-            properties_.current_step_size = result.effective_step_size;
-            properties_.current_momentum = result.effective_momentum;
-            properties_.current_weight_decay = result.effective_weight_decay;
-            properties_.additional_schedule_values = result.additional_schedule_values;
-            ++properties_.completed_steps;
-        }
-        implementation_->properties_ = properties_;
-        return result;
-    }
-
-private:
-    void query_schedules(ScheduleQuery& query) const noexcept override {
-        implementation_->query_schedules(query);
-    }
-
-    std::unique_ptr<Optimizer> implementation_;
-};
-
-std::unique_ptr<Optimizer> RuntimeOptimizerFactory::operator()() const {
-    auto instance = create();
-    if (!instance) return {};
-    // A custom builder may delegate construction to another registered factory.
-    if (auto* tracked = dynamic_cast<TrackedOptimizer*>(instance.get())) {
-        if (cautious_epsilon) tracked->set_cautious(cautious_epsilon);
-        return instance;
-    }
-    return std::make_unique<TrackedOptimizer>(std::move(instance), cautious_epsilon);
+void detail::OptimizerCalls::reset(const MLP& network) {
+    auto& optimizer = static_cast<Optimizer&>(*this);
+    optimizer.reset_impl(network);
+    auto& state = optimizer.properties_;
+    state = {
+        .cautious = state.cautious,
+        .cautious_epsilon = state.cautious_epsilon
+    };
 }
-} // namespace detail
+
+TrainingStepResult detail::OptimizerCalls::step(OptimizerContext& context) {
+    auto& optimizer = static_cast<Optimizer&>(*this);
+    auto result = optimizer.step_impl(context);
+    if (result.updated) {
+        auto& state = optimizer.properties_;
+        state.batch_mode = context.batch_mode;
+        state.batch_size = context.batch.size();
+        state.current_step_size = result.effective_step_size;
+        state.current_momentum = result.effective_momentum;
+        state.current_weight_decay = result.effective_weight_decay;
+        state.additional_schedule_values = result.additional_schedule_values;
+        ++state.completed_steps;
+    }
+    return result;
+}
+
+std::unique_ptr<Optimizer> detail::CautiousFactory::operator()() const {
+    auto instance = create();
+    if (instance) {
+        instance->properties_.cautious = true;
+        instance->properties_.cautious_epsilon = epsilon;
+    }
+    return instance;
+}
 
 bool OptimizerSpec::supports_batch_mode(BatchMode mode) const noexcept {
     const auto& modes = traits.batch_modes;
@@ -90,13 +65,12 @@ OptimizerSpec with_cautious(OptimizerSpec optimizer, double epsilon) {
     detail::require_positive(epsilon, "Cautious epsilon");
     if (!optimizer.traits.supports_cautious_masking)
         throw std::invalid_argument("Optimizer must support cautious direction masking.");
-    if (!optimizer.make.target<detail::RuntimeOptimizerFactory>())
-        optimizer.make = detail::RuntimeOptimizerFactory{std::move(optimizer.make)};
-    auto& runtime = *optimizer.make.target<detail::RuntimeOptimizerFactory>();
-    runtime.cautious_epsilon = epsilon;
+    auto* policy = optimizer.make.target<detail::CautiousFactory>();
+    auto create = policy ? std::move(policy->create) : std::move(optimizer.make);
     // The compatibility options expose a second view of the same setting.
-    if (auto* legacy = runtime.create.target<ConfiguredOptimizerFactory<CAdamWOptions>>())
+    if (auto* legacy = create.target<ConfiguredOptimizerFactory<CAdamWOptions>>())
         legacy->options_.cautious_epsilon = epsilon;
+    optimizer.make = detail::CautiousFactory{std::move(create), epsilon};
     return optimizer;
 }
 
@@ -237,18 +211,19 @@ namespace
 
         const char* name() const noexcept override { return sgd_name(options_.momentum_mode); }
 
-        void reset(const MLP& network) override {
+    private:
+        void reset_impl(const MLP& network) override {
             if (options_.momentum_mode == MomentumMode::None) {
                 validate_network(network);
             } else {
                 velocity_ = make_zero_gradients_like(network);
             }
-            update_index_ = 0;
         }
 
-        TrainingStepResult step(OptimizerContext& context) override {
+        TrainingStepResult step_impl(OptimizerContext& context) override {
             validate_step_context(context);
-            const double rate = scheduled_rate(options_.learning_rate_schedule, update_index_);
+            const auto index = properties().completed_steps;
+            const double rate = scheduled_rate(options_.learning_rate_schedule, index);
             const auto& gradient = context.current_gradient;
             NetworkGradients next_velocity;
             NetworkGradients direction = gradient;
@@ -256,12 +231,12 @@ namespace
             if (options_.momentum_mode != MomentumMode::None) {
                 double momentum = options_.momentum;
                 if (options_.momentum_schedule) {
-                    momentum = options_.momentum_schedule(update_index_);
+                    momentum = options_.momentum_schedule(index);
                     validate_momentum(momentum, options_.momentum_mode);
                 }
                 used_momentum = momentum;
                 next_velocity = scaled_gradient(velocity_, momentum);
-                const double gradient_weight = update_index_ == 0 ? 1.0 : 1.0 - options_.dampening;
+                const double gradient_weight = index == 0 ? 1.0 : 1.0 - options_.dampening;
                 add_scaled(next_velocity, gradient, gradient_weight);
                 if (options_.momentum_mode == MomentumMode::Nesterov) {
                     add_scaled(direction, next_velocity, momentum);
@@ -276,11 +251,9 @@ namespace
             result.effective_momentum = used_momentum;
             context.network = std::move(candidate);
             velocity_ = std::move(next_velocity);
-            ++update_index_;
             return result;
         }
 
-    private:
         void query_schedules(ScheduleQuery& query) const noexcept override {
             query.match(schedules::learning_rate, options_.learning_rate_schedule);
             if (options_.momentum_mode != MomentumMode::None)
@@ -289,7 +262,6 @@ namespace
 
         SGDOptions options_;
         NetworkGradients velocity_;
-        std::size_t update_index_{};
     };
 
     // Construct a direction from each gradient coordinate and its corresponding
@@ -316,15 +288,15 @@ namespace
 
         const char* name() const noexcept override { return decay_ ? "RMSProp" : "AdaGrad"; }
 
-        void reset(const MLP& network) override {
+    private:
+        void reset_impl(const MLP& network) override {
             squared_gradient_ = make_zero_gradients_like(network);
-            update_index_ = 0;
         }
 
-        TrainingStepResult step(OptimizerContext& context) override {
+        TrainingStepResult step_impl(OptimizerContext& context) override {
             validate_step_context(context);
             detail::require_gradient_shape(squared_gradient_, context.network);
-            const double rate = scheduled_rate(schedule_, update_index_);
+            const double rate = scheduled_rate(schedule_, properties().completed_steps);
             auto next = squared_gradient_;
             auto direction = adaptive_direction(context.current_gradient, [&](double g, double& accumulator) {
                 const double square = g * g;
@@ -337,11 +309,9 @@ namespace
             auto result = evaluate_scheduled_update(context, candidate, rate);
             context.network = std::move(candidate);
             squared_gradient_ = std::move(next);
-            ++update_index_;
             return result;
         }
 
-    private:
         void query_schedules(ScheduleQuery& query) const noexcept override {
             query.match(schedules::learning_rate, schedule_);
         }
@@ -350,7 +320,6 @@ namespace
         double epsilon_;
         std::optional<double> decay_;
         NetworkGradients squared_gradient_;
-        std::size_t update_index_{};
     };
 
     class AdamOptimizer final : public Optimizer {
@@ -364,25 +333,26 @@ namespace
 
         const char* name() const noexcept override { return name_; }
 
-        void reset(const MLP& network) override {
+    private:
+        void reset_impl(const MLP& network) override {
             auto first = make_zero_gradients_like(network);
             auto second = first;
             first_moment_ = std::move(first);
             second_moment_ = std::move(second);
-            update_index_ = 0;
         }
 
-        TrainingStepResult step(OptimizerContext& context) override {
+        TrainingStepResult step_impl(OptimizerContext& context) override {
             validate_step_context(context);
             detail::require_gradient_shape(first_moment_, context.network);
-            const double rate = scheduled_rate(options_.learning_rate_schedule, update_index_);
+            const auto index = properties().completed_steps;
+            const double rate = scheduled_rate(options_.learning_rate_schedule, index);
             auto decay = weight_decay_;
             if (weight_decay_schedule_) {
-                decay = weight_decay_schedule_(update_index_);
+                decay = weight_decay_schedule_(index);
                 detail::require_nonnegative(*decay, "Weight decay");
             }
-            const double correction1 = 1.0 - std::pow(options_.beta1, update_index_ + 1);
-            const double correction2 = 1.0 - std::pow(options_.beta2, update_index_ + 1);
+            const double correction1 = 1.0 - std::pow(options_.beta1, index + 1);
+            const double correction2 = 1.0 - std::pow(options_.beta2, index + 1);
             auto next_first = first_moment_;
             auto next_second = second_moment_;
             auto direction = adaptive_direction(context.current_gradient, [&](double g, double& first, double& second) {
@@ -399,11 +369,9 @@ namespace
             context.network = std::move(candidate);
             first_moment_ = std::move(next_first);
             second_moment_ = std::move(next_second);
-            ++update_index_;
             return result;
         }
 
-    private:
         template<class Options>
         AdamOptimizer(Options options, const char* name)
             : options_{std::move(options.learning_rate_schedule), options.beta1, options.beta2, options.epsilon},
@@ -422,7 +390,6 @@ namespace
         Schedule<double> weight_decay_schedule_{};
         NetworkGradients first_moment_;
         NetworkGradients second_moment_;
-        std::size_t update_index_{};
     };
 
     NetworkGradients gradient_difference(
@@ -442,20 +409,14 @@ namespace
             return "NewtonCG";
         }
 
-        void reset(const MLP& network) override {
+    private:
+        void reset_impl(const MLP& network) override {
             validate_network(network);
         }
 
-        TrainingStepResult step(OptimizerContext& context) override {
+        TrainingStepResult step_impl(OptimizerContext& context) override {
             validate_step_context(context, line_search_traits(true), false);
 
-            return _step(context);
-        }
-
-    private:
-        NewtonCGOptions options_;
-
-        TrainingStepResult _step(OptimizerContext& context) {
             TrainingStepResult result{};
             result.previous_loss = context.current_loss;
             result.new_loss = context.current_loss;
@@ -537,6 +498,8 @@ namespace
             result.effective_step_size = result.line_search.step_size;
             return result;
         }
+
+        NewtonCGOptions options_;
     };
 
     class LBFGSOptimizer final : public Optimizer
@@ -549,15 +512,20 @@ namespace
             return "LBFGS";
         }
 
-        void reset(const MLP& network) override
+    private:
+        void reset_impl(const MLP& network) override
         {
             validate_network(network);
+            clear_history();
+        }
+
+        void clear_history() {
             steps_.clear();
             gradient_changes_.clear();
             inverse_curvatures_.clear();
         }
 
-        TrainingStepResult step(OptimizerContext& context) override
+        TrainingStepResult step_impl(OptimizerContext& context) override
         {
             validate_step_context(context, line_search_traits(false), false);
 
@@ -603,7 +571,7 @@ namespace
                 return result;
             }
 
-            if (restart) reset(context.network);
+            if (restart) clear_history();
             if (strong_wolfe) {
                 const NetworkGradients step = scaled_gradient(
                     direction, result.line_search.step_size
@@ -622,7 +590,6 @@ namespace
             return result;
         }
 
-    private:
         NetworkGradients make_lbfgs_direction(
             const NetworkGradients& gradient
         ) const
@@ -873,8 +840,6 @@ OptimizerSpec make_custom_optimizer(
     };
 
     validate_optimizer_spec(spec);
-    if (!spec.make.target<detail::RuntimeOptimizerFactory>())
-        spec.make = detail::RuntimeOptimizerFactory{std::move(spec.make)};
     return spec;
 }
 

@@ -7,19 +7,15 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "require_near.hpp"
+
 using namespace nablanet;
+using test_support::require_near;
 
 namespace {
 void require(bool condition, const char* message)
 {
     if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-void require_near(double actual, double expected, double tolerance, const char* message)
-{
-    if (std::abs(actual - expected) > tolerance) {
         throw std::runtime_error(message);
     }
 }

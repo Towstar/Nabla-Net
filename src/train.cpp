@@ -21,47 +21,23 @@ bool has_proximal_regularizer(const ObjectiveConfig& objective)
         [](const RegularizationTerm& term) { return term.proximal; }
     );
 }
-}
 
-TrainingReport train(
+TrainingStopReason run_training(
     MLP& network,
     const Dataset& dataset,
-    const OptimizerSpec& optimizer,
+    Optimizer& optimizer,
     const TrainingConfig& config,
-    const ObjectiveConfig& objective
+    const ObjectiveConfig& objective,
+    TrainingReport& report
 ) {
-    validate_training_inputs(network, dataset, optimizer, config, objective);
-    // Legacy aggregate specs may supply a bare factory directly.
-    std::unique_ptr<Optimizer> optimizer_instance = optimizer.make.target<detail::RuntimeOptimizerFactory>()
-        ? optimizer.make() : detail::RuntimeOptimizerFactory{optimizer.make}();
-    if (!optimizer_instance)
-        throw std::runtime_error("Optimizer factory returned a null optimizer.");
-    optimizer_instance->reset(network);
-
-    TrainingReport report;
-    report.optimizer_name = optimizer.name;
-    report.optimizer_properties = optimizer_instance->properties();
-    report.optimizer_properties.batch_mode = config.batch_mode;
     const bool clipping = config.gradient_clipping.enabled();
-
+    const bool proximal = has_proximal_regularizer(objective);
     std::mt19937 random_engine(config.shuffle_seed);
-
     const std::size_t batch_size = get_effective_batch_size(config, dataset.size());
 
-    const auto maximum_epochs = config.max_epochs;
-
-    const auto maximum_iterations =
-        config.max_iterations;
-
-    std::size_t epoch = 0;
-    while (!maximum_epochs.has_value() || epoch < *maximum_epochs) {
+    for (;;) {
         const std::vector<std::size_t> order = make_epoch_order(dataset.size(), config, random_engine);
         for (std::size_t begin = 0; begin < dataset.size(); begin += batch_size) {
-            if (maximum_iterations.has_value() && report.steps >= *maximum_iterations) {
-                report.completed = true;
-                report.stop_reason = TrainingStopReason::MaxIterations;
-                return report;
-            }
             const std::size_t remaining = dataset.size() - begin;
             const std::size_t count = std::min(batch_size, remaining);
             const std::size_t end = begin + count;
@@ -76,9 +52,7 @@ TrainingReport train(
                 report.final_loss = current_loss;
                 report.final_gradient_norm = current_gradient_norm;
                 report.final_parameter_change = 0.0;
-                report.completed = true;
-                report.stop_reason = TrainingStopReason::GradientTolerance;
-                return report;
+                return TrainingStopReason::GradientTolerance;
             }
             const MLP before_step = network;
             NetworkGradients raw_gradient;
@@ -97,20 +71,9 @@ TrainingReport train(
                 clipping ? &raw_gradient : nullptr
             };
 
-            // THE DESCENT STEP
-            TrainingStepResult step_result = optimizer_instance->step(context);
-            const double reported_norm = clipping ? current_gradient_norm : step_result.gradient_norm;
-
-            if (!step_result.updated) {
-                report.final_loss = step_result.new_loss;
-                report.final_gradient_norm = reported_norm;
-                report.final_parameter_change = parameter_change(before_step, network);
-                report.completed = true;
-                report.stop_reason = TrainingStopReason::OptimizerStopped;
-                return report;
-            }
-
-            if (has_proximal_regularizer(objective)) {
+            if (config.observer) config.observer->on_step_begin(report.optimizer_properties);
+            TrainingStepResult step_result = optimizer.step(context);
+            if (step_result.updated && proximal) {
                 if (!step_result.effective_step_size.has_value()) {
                     throw std::runtime_error(
                         "Optimizer did not report an effective step size required by a proximal regularizer."
@@ -123,52 +86,55 @@ TrainingReport train(
                 );
                 step_result.new_loss = objective_loss(network, batch, objective, config.execution);
             }
-            validate_network(network);
-            const double change = parameter_change(before_step, network);
-
-            const bool completed_epoch = (end == dataset.size());
-
-            report.steps++;
-            report.optimizer_properties = optimizer_instance->properties();
-
             report.final_loss = step_result.new_loss;
-            report.final_gradient_norm = reported_norm;
-            report.final_parameter_change = change;
+            report.final_gradient_norm = clipping ? current_gradient_norm : step_result.gradient_norm;
+            report.final_parameter_change = parameter_change(before_step, network);
+            if (config.observer) config.observer->on_step_end(step_result);
+            if (!step_result.updated) return TrainingStopReason::OptimizerStopped;
 
+            report.optimizer_properties = optimizer.properties();
+            report.steps = report.optimizer_properties.completed_steps;
             if (config.record_history) {
                 report.losses.push_back(step_result.new_loss);
-                report.gradient_norms.push_back(reported_norm);
-                report.parameter_changes.push_back(change);
+                report.gradient_norms.push_back(report.final_gradient_norm);
+                report.parameter_changes.push_back(report.final_parameter_change);
                 report.step_sizes.push_back(step_result.effective_step_size);
             }
 
-            if (completed_epoch) {
-                epoch++;
-                report.epochs_completed = epoch;
-            }
-
-            if (config.parameter_change_tolerance.has_value() && change <= *config.parameter_change_tolerance) {
-                report.completed = true;
-                report.stop_reason = TrainingStopReason::ParameterChangeTolerance;
-                return report;
-            }
-            if (maximum_iterations.has_value() && report.steps >= *maximum_iterations) {
-                report.completed = true;
-                report.stop_reason = TrainingStopReason::MaxIterations;
-                return report;
-            }
-            if (completed_epoch &&
-                maximum_epochs.has_value() &&
-                epoch >= *maximum_epochs) {
-                report.completed = true;
-                report.stop_reason = TrainingStopReason::MaxEpochs;
-                return report;
-            }
+            if (end == dataset.size()) ++report.epochs_completed;
+            if (config.parameter_change_tolerance && report.final_parameter_change <= *config.parameter_change_tolerance)
+                return TrainingStopReason::ParameterChangeTolerance;
+            if (config.max_iterations && report.steps >= *config.max_iterations)
+                return TrainingStopReason::MaxIterations;
+            if (config.max_epochs && report.epochs_completed >= *config.max_epochs)
+                return TrainingStopReason::MaxEpochs;
         }
     }
-    throw std::logic_error(
-        "Training loop exited without a stop reason."
-    );
+}
+} // namespace
+
+TrainingReport train(
+    MLP& network,
+    const Dataset& dataset,
+    const OptimizerSpec& optimizer,
+    const TrainingConfig& config,
+    const ObjectiveConfig& objective
+) {
+    validate_training_inputs(network, dataset, optimizer, config, objective);
+    auto instance = optimizer.make();
+    if (!instance) throw std::runtime_error("Optimizer factory returned a null optimizer.");
+    instance->reset(network);
+
+    TrainingReport report;
+    report.optimizer_name = optimizer.name;
+    report.optimizer_properties = instance->properties();
+    report.optimizer_properties.batch_mode = config.batch_mode;
+
+    if (config.observer) config.observer->on_training_begin();
+    report.stop_reason = run_training(network, dataset, *instance, config, objective, report);
+    report.completed = true;
+    if (config.observer) config.observer->on_training_end(report);
+    return report;
 }
 
 void detail::validate_optimizer_objective(const ObjectiveConfig& objective,
