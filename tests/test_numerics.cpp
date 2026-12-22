@@ -6,16 +6,10 @@
 #include <limits>
 #include <stdexcept>
 
-using namespace nablanet;
+#include "require_near.hpp"
 
-namespace {
-void require_near(double actual, double expected, double tolerance, const char* message)
-{
-    if (std::abs(actual - expected) > tolerance) {
-        throw std::runtime_error(message);
-    }
-}
-}
+using namespace nablanet;
+using test_support::require_near;
 
 int main()
 {

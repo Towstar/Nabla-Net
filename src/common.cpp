@@ -1,3 +1,4 @@
+#include "detail/validation.hpp"
 #include "detail/common.hpp"
 
 #include <algorithm>
@@ -12,16 +13,12 @@ namespace nablanet {
 /// <param name="z"></param>
 /// <returns></returns>
 double normalcdf(double z) {
-    if (!std::isfinite(z)) {
-        throw std::invalid_argument("normalcdf input must be finite.");
-    }
+    detail::require_finite(z, "normalcdf input");
     return 0.5 * std::erfc(-z / std::sqrt(2.0));
 }
 
 double normalpdf(double z) {
-    if (!std::isfinite(z)) {
-        throw std::invalid_argument("normalpdf input must be finite.");
-    }
+    detail::require_finite(z, "normalpdf input");
     constexpr double pi = 3.14159265358979323846;
     return std::exp(-0.5 * z * z) / std::sqrt(2.0 * pi);
 }

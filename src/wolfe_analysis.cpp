@@ -1,4 +1,5 @@
 // Wolfe line-search and direction-analysis implementation.
+#include "detail/validation.hpp"
 #include "detail/wolfe_analysis.hpp"
 #include "detail/execution.hpp"
 
@@ -10,9 +11,7 @@ namespace nablanet {
 
 double dot_product(const Values& left, const Values& right)
 {
-    if (left.size() != right.size()) {
-        throw std::invalid_argument("Vector sizes must match for dot product.");
-    }
+    detail::require_size(right.size(), left.size(), "Dot product operand");
     double sum = 0.0;
     for (size_t i = 0; i < left.size(); i++) {
         sum += left[i] * right[i];
@@ -22,27 +21,11 @@ double dot_product(const Values& left, const Values& right)
 
 double network_vector_dot(const NetworkGradients& left, const NetworkGradients& right)
 {
-    if (left.layers.size() != right.layers.size()) {
-        throw std::invalid_argument("Gradient layer counts must match for dot product.");
-	}
+    detail::require_gradient_shape(right, left);
+    detail::require_finite(left);
+    detail::require_finite(right);
     double sum = 0.0;
-    for (size_t i = 0; i < left.layers.size(); i++) {
-        if (left.layers[i].weights.size() != right.layers[i].weights.size())
-			throw std::invalid_argument("Gradient weight counts must match for dot product.");
-		if (left.layers[i].biases.size() != right.layers[i].biases.size())
-			throw std::invalid_argument("Gradient bias counts must match for dot product.");
-        for (size_t j = 0; j < left.layers[i].weights.size(); j++) {
-            if (!std::isfinite(left.layers[i].weights[j]))
-                throw std::invalid_argument("Weight gradient is not finite");
-            if (!std::isfinite(right.layers[i].weights[j]))
-                throw std::invalid_argument("Right Weight gradient is not finite");
-        }
-        for (size_t j = 0; j < left.layers[i].biases.size(); j++) {
-            if (!std::isfinite(left.layers[i].biases[j]))
-                throw std::invalid_argument("Bias gradient is not finite");
-            if (!std::isfinite(right.layers[i].biases[j]))
-                throw std::invalid_argument("Right Bias gradient is not finite");
-        }
+    for (std::size_t i = 0; i < left.layers.size(); ++i) {
 		double weight_dot = dot_product(left.layers[i].weights, right.layers[i].weights);
 		double bias_dot = dot_product(left.layers[i].biases, right.layers[i].biases);
 
@@ -61,18 +44,7 @@ double network_vector_dot(const NetworkGradients& left, const NetworkGradients& 
 
 NetworkDirection make_negative_gradient_direction(const NetworkGradients& gradient)
 {
-    for (size_t i = 0; i < gradient.layers.size(); i++) {
-        if (gradient.layers[i].biases.size() != gradient.layers[i].biases.size())
-            throw std::invalid_argument("Gradient bias counts must match for dot product.");
-        for (size_t j = 0; j < gradient.layers[i].weights.size(); j++) {
-            if (!std::isfinite(gradient.layers[i].weights[j]))
-                throw std::invalid_argument("Weight gradient is not finite");
-        }
-        for (size_t j = 0; j < gradient.layers[i].biases.size(); j++)
-            if (!std::isfinite(gradient.layers[i].biases[j]))
-                throw std::invalid_argument("Bias gradient is not finite");
-    }
-
+    detail::require_finite(gradient);
     NetworkGradients neg_grad = gradient;
 	for (LayerGradients& layer : neg_grad.layers) {
         for (double& weight : layer.weights) {
@@ -85,26 +57,41 @@ NetworkDirection make_negative_gradient_direction(const NetworkGradients& gradie
 	return neg_grad;
 }
 
-double downhill_cosine(const NetworkGradients& gradient, const NetworkDirection& direction){
-	double numerator = -1 * network_vector_dot(gradient, direction);
-    double grad_norm = gradient_l2_norm(gradient);
-    double direction_norm = gradient_l2_norm(direction);
-	if (grad_norm <= 0 || direction_norm <= 0)
-		throw std::invalid_argument("Gradient or direction L2 norm is zero or negative, cannot compute downhill cosine");
-    double denominator = grad_norm * direction_norm;
-	double fraction = std::isfinite(denominator) ? numerator / denominator :
-        throw std::invalid_argument("||gradient|| * ||denominator|| is not finite");
-	fraction = std::isfinite(fraction) ? fraction : throw std::invalid_argument("Downhill cosine is not finite");
-	fraction = std::clamp(fraction, -1.0, 1.0);
-    return fraction;
+namespace {
+// The raw objective derivative can be much larger than a clipped direction.
+// Normalize each operand independently before computing its angle.
+std::optional<double> direction_cosine(const NetworkGradients& gradient, const NetworkDirection& direction) {
+    detail::require_gradient_shape(direction, gradient);
+    const double g_scale = maximum_absolute_gradient(gradient);
+    const double d_scale = maximum_absolute_gradient(direction);
+    if (g_scale == 0.0 || d_scale == 0.0) return std::nullopt;
+    double dot = 0.0, g_square = 0.0, d_square = 0.0;
+    for (std::size_t l = 0; l < gradient.layers.size(); ++l) {
+        for (auto member : {&LayerGradients::weights, &LayerGradients::biases}) {
+            const auto& g_block = gradient.layers[l].*member;
+            const auto& d_block = direction.layers[l].*member;
+            for (std::size_t i = 0; i < g_block.size(); ++i) {
+                const double g = g_block[i] / g_scale;
+                const double d = d_block[i] / d_scale;
+                dot += g * d;
+                g_square += g * g;
+                d_square += d * d;
+            }
+        }
+    }
+    return std::clamp(-dot / std::sqrt(g_square * d_square), -1.0, 1.0);
+}
+} // namespace
+
+double downhill_cosine(const NetworkGradients& gradient, const NetworkDirection& direction) {
+    const auto cosine = direction_cosine(gradient, direction);
+    if (!cosine) throw std::invalid_argument("Downhill cosine requires a nonzero gradient and direction.");
+    return *cosine;
 }
 
 bool is_downhill_direction(const NetworkGradients& gradient, const NetworkDirection& direction, const double minimum_cosine){
-    if (gradient_l2_norm(gradient) == 0.0 || gradient_l2_norm(direction) == 0.0) {
-        return false;
-    }
-    double downhill_cos = downhill_cosine(gradient, direction);
-    return downhill_cos > minimum_cosine;
+    const auto cosine = direction_cosine(gradient, direction);
+    return cosine && *cosine > minimum_cosine;
 }
 
 bool wolfe_parameters_are_valid(const WolfeParameters& params) noexcept {
@@ -146,11 +133,7 @@ void validate_wolfe_parameters(const WolfeParameters& params) {
 }
 
 void apply_direction(MLP& network, const NetworkDirection& direction, const double scale) {
-    if (!std::isfinite(scale)) {
-        throw std::invalid_argument("Direction scale must be finite.");
-    }
-
-    validate_network(network);
+    detail::require_finite(scale, "Direction scale");
     validate_gradients_like(network, direction);
     MLP candidate = network;
 
@@ -183,9 +166,7 @@ void apply_direction(MLP& network, const NetworkDirection& direction, const doub
 
 MLP make_candidate_network(const MLP& current_network, const NetworkDirection& direction, const double step_size)
 {
-    if (!learning_rate_is_valid(step_size)) {
-        throw std::invalid_argument("Candidate step size must be positive and finite.");
-    }
+    detail::require_positive(step_size, "Step size");
 
     MLP candidate_network = current_network;
     apply_direction(candidate_network, direction, step_size);
@@ -200,20 +181,11 @@ bool satisfies_sufficient_decrease(
     const double sufficient_decrease_constant
 )
 {
-    if (!(std::isfinite(candidate_loss)))
-		throw std::invalid_argument("Candidate loss must be finite.");
-	if (!(std::isfinite(current_loss)))
-		throw std::invalid_argument("Current loss must be finite.");
-	if (!(std::isfinite(step_size)) || step_size <= 0.0)
-		throw std::invalid_argument("Step size must be positive and finite.");
-	if (!(std::isfinite(initial_directional_derivative)))
-		throw std::invalid_argument("Initial directional derivative must be finite.");
-	if (!(std::isfinite(sufficient_decrease_constant)) || sufficient_decrease_constant <= 0.0 || sufficient_decrease_constant >= 1.0)
-		throw std::invalid_argument("Sufficient decrease constant must be in the range (0,1).");
-    if (step_size <= 0)
-		throw std::invalid_argument("Step size must be positive.");
-	if (sufficient_decrease_constant <= 0 || sufficient_decrease_constant >= 1)
-		throw std::invalid_argument("Sufficient decrease constant must be in the range (0,1).");
+    detail::require_finite(candidate_loss, "Candidate loss");
+    detail::require_finite(current_loss, "Current loss");
+    detail::require_positive(step_size, "Step size");
+    detail::require_finite(initial_directional_derivative, "Initial directional derivative");
+    detail::require_open_unit_interval(sufficient_decrease_constant, "Sufficient decrease constant");
 	if (initial_directional_derivative >= 0)
 		throw std::invalid_argument("Initial directional derivative must be negative for a downhill direction.");
 
@@ -226,12 +198,9 @@ bool satisfies_sufficient_decrease(
 
 bool satisfies_strong_curvature(const double candidate_directional_derivative, const double initial_directional_derivative, const double curvature_constant)
 {
-	if (!(std::isfinite(candidate_directional_derivative)))
-		throw std::invalid_argument("Candidate directional derivative must be finite.");
-	if (!(std::isfinite(initial_directional_derivative)))
-		throw std::invalid_argument("Initial directional derivative must be finite.");
-	if (!(std::isfinite(curvature_constant)) || curvature_constant <= 0.0 || curvature_constant >= 1.0)
-		throw std::invalid_argument("Curvature constant must be in the range (0,1).");
+    detail::require_finite(candidate_directional_derivative, "Candidate directional derivative");
+    detail::require_finite(initial_directional_derivative, "Initial directional derivative");
+    detail::require_open_unit_interval(curvature_constant, "Curvature constant");
 	if (initial_directional_derivative >= 0)
 		throw std::invalid_argument("Initial directional derivative must be negative for a downhill direction.");
 
@@ -369,9 +338,7 @@ LineSearchResult backtracking_wolfe_stepsize(
     validate_objective_config(objective);
     validate_wolfe_parameters(parameters);
 
-    if (!std::isfinite(current_loss)) {
-        throw std::invalid_argument("Current loss must be finite.");
-    }
+    detail::require_finite(current_loss, "Current loss");
 
     if (!is_downhill_direction(
             current_gradient,

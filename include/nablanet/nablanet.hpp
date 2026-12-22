@@ -5,8 +5,10 @@
 // helpers and line-search implementation mechanics intentionally remain
 // source-private implementation details.
 #include "execution.hpp"
+#include "gradient_transforms.hpp"
 #include "mlp.hpp"
 #include "norms.hpp"
 #include "objective_functions.hpp"
 #include "optimizers.hpp"
+#include "schedules.hpp"
 #include "train.hpp"

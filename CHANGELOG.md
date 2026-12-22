@@ -6,6 +6,28 @@ breaking changes.
 
 ## Unreleased
 
+- Optimizers manage accepted-step properties and schedule indices directly.
+  Existing `reset` and `step` overrides remain supported. New subclasses can
+  implement `reset_impl` and `step_impl` for automatic tracking on direct calls.
+- Added `cmake -P cmake/CheckCompilers.cmake` for GCC, Clang and Windows MSVC
+  builds, tests and installed-package checks locally and in CI. Set
+  `-DRUN_TESTS=OFF` before `-P` to compile and link without running tests.
+- Added optional `TrainingObserver` callbacks for training and optimizer
+  attempts, including early stops and rejected updates, independent of history.
+- Optimizer properties and training reports expose the momentum and weight
+  decay used by the last accepted step. Custom optimizers can report values
+  under typed schedule keys for lookup without evaluating their callbacks.
+- Added typed lookup of live optimizer schedule callables, including custom
+  keys and signatures. SGD momentum and AdamW/CAdamW weight decay now
+  accept per-update schedules alongside the existing scalar options.
+- Added global and group gradient clipping, applied after batch reduction.
+  Every built-in supports cautious direction masking, including the existing
+  CAdamW entry point. Optimizers expose batching capabilities, active cautious
+  settings, accepted step sizes, batch sizes, and completed update counts.
+- Unified plain, classical-momentum, and Nesterov SGD. Optimizer specifications
+  expose their step requirements, supported features, and configured options.
+- Shared input validation across networks, objectives, optimizers, and training
+  now reports expected and actual sizes for shape mismatches.
 - Added an extensible, standalone norm contract with `vector_norm` and
   `network_norm` overloads for parameters and gradients, plus stable L-p
   evaluation for real p >= 1 and infinity.

@@ -4,6 +4,13 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" NABLANET_VERSION)
 string(STRIP "${NABLANET_VERSION}" NABLANET_VERSION)
 project(NablaNet VERSION ${NABLANET_VERSION} LANGUAGES CXX)
 
+# The contributor checks must actually use the requested compiler family.
+if(DEFINED NABLANET_EXPECT_COMPILER AND
+   NOT CMAKE_CXX_COMPILER_ID STREQUAL NABLANET_EXPECT_COMPILER AND
+   NOT (NABLANET_EXPECT_COMPILER STREQUAL "Clang" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang"))
+    message(FATAL_ERROR "Expected ${NABLANET_EXPECT_COMPILER}, got ${CMAKE_CXX_COMPILER_ID} at ${CMAKE_CXX_COMPILER}")
+endif()
+
 include(GNUInstallDirs)
 include(CTest)
 include(CMakePackageConfigHelpers)
@@ -16,6 +23,7 @@ option(NABLANET_BUILD_EXAMPLES "Build NablaNet usage examples" OFF)
 set(NABLANET_CORE_SOURCES
     src/common.cpp
     src/execution.cpp
+    src/gradient_transforms.cpp
     src/mlp.cpp
     src/norms.cpp
     src/objective_functions.cpp
@@ -66,12 +74,18 @@ if(BUILD_TESTING)
     endfunction()
 
     add_nablanet_test(nablanet_test_numerics tests/test_numerics.cpp Numerics)
+    add_nablanet_test(nablanet_test_validation tests/test_validation.cpp Numerics)
     add_nablanet_test(nablanet_test_norms tests/test_norms.cpp Numerics)
     add_nablanet_test(nablanet_test_initializers tests/test_initializers.cpp Initialization)
     add_nablanet_test(nablanet_test_activations tests/test_activations.cpp Activations)
     add_nablanet_test(nablanet_test_parallel tests/test_parallel.cpp Parallel)
     set_tests_properties(nablanet_test_parallel PROPERTIES TIMEOUT 60)
     add_nablanet_test(nablanet_test_adamw tests/test_adamw.cpp Optimizers)
+    add_nablanet_test(nablanet_test_optimizer_contract tests/test_optimizer_contract.cpp Optimizers)
+    add_nablanet_test(nablanet_test_optimizer_schedules tests/test_optimizer_schedules.cpp Optimizers)
+    add_nablanet_test(nablanet_test_gradient_transforms tests/test_gradient_transforms.cpp Optimizers)
+    add_nablanet_test(nablanet_test_optimizer_pipeline tests/test_optimizer_pipeline.cpp Optimizers)
+    add_nablanet_test(nablanet_test_training_observer tests/test_training_observer.cpp Training)
     add_nablanet_test(nablanet_test_cadamw tests/test_cadamw.cpp Optimizers)
     add_nablanet_test(nablanet_test_proximal tests/test_proximal.cpp Regularization)
     add_nablanet_test(nablanet_test_regularization tests/test_regularization.cpp Regularization)

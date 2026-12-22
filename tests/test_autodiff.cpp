@@ -9,7 +9,10 @@
 #include <string>
 #include <type_traits>
 
+#include "require_near.hpp"
+
 using namespace nablanet;
+using test_support::require_near;
 
 namespace {
 
@@ -19,22 +22,6 @@ void require(const bool condition, const char* message)
 {
     if (!condition) {
         throw std::runtime_error(message);
-    }
-}
-
-void require_near(
-    const double actual,
-    const double expected,
-    const double tolerance,
-    const std::string& message
-)
-{
-    if (!std::isfinite(actual) || !std::isfinite(expected) ||
-        std::abs(actual - expected) > tolerance) {
-        throw std::runtime_error(
-            message + ": expected " + std::to_string(expected) +
-            ", got " + std::to_string(actual)
-        );
     }
 }
 
@@ -640,6 +627,40 @@ void test_sample_loss_hvps()
     );
 }
 
+void test_mixed_activation_curvature()
+{
+    auto network = make_mlp({2, 3, 3, 2}, 57);
+    network.layer_activations = {Activations::SoLU, Activations::SiLU, Activations::Sigmoid};
+    const Dataset batch{
+        {{0.35, -0.42}, {1, 0}},
+        {{-0.15, 0.27}, {0, 1}},
+        {{0.21, 0.73}, {1, 0}}
+    };
+    auto tangent = make_zero_gradients_like(network);
+    double component = -0.3;
+    for (auto& layer : tangent.layers) {
+        for (auto* block : {&layer.weights, &layer.biases}) {
+            for (double& value : *block) {
+                value = component;
+                component += 0.02;
+            }
+        }
+    }
+
+    // MSE differentiates the output activation. Cross-entropy uses logits.
+    for (const auto& data : {make_mean_squared_error_objective(), make_softmax_cross_entropy_objective()}) {
+        auto objective = make_objective_config(data, make_l2_regularization(0.03, true));
+        const auto expected = central_difference_objective_gradient(network, tangent, batch, objective);
+        const auto actual = objective_hessian_vector_product(network, batch, tangent, objective, {2});
+        require_gradients_near(actual, expected, 1e-8, "Mixed activation and regularization HVP");
+
+        objective.regularizers.front().add_hessian_vector_product = {};
+        require_invalid_argument([&] {
+            objective_hessian_vector_product(network, batch, tangent, objective);
+        }, "A missing smooth regularizer HVP must not silently drop curvature");
+    }
+}
+
 void test_regularized_objective_hvp()
 {
     const MLP network = make_autodiff_network(Activations::Sigmoid);
@@ -795,6 +816,7 @@ int main()
         test_objective_loss_hvps();
         test_network_forward_jvp();
         test_sample_loss_hvps();
+        test_mixed_activation_curvature();
         test_regularized_objective_hvp();
         test_l2_hvp_excludes_biases_by_default();
         test_missing_jvp_callbacks_are_rejected();

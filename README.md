@@ -50,6 +50,38 @@ Focused objective checks are available with:
 ctest --test-dir build -L Objectives --output-on-failure
 ```
 
+### Check multiple compilers
+
+Run these commands from the repository root. The first builds and links
+everything. The second also runs CTest and an application that uses the
+installed library. Tests run by default if you omit `-DRUN_TESTS`.
+
+```sh
+cmake -DRUN_TESTS=OFF -P cmake/CheckCompilers.cmake
+cmake -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+```
+
+The default run requires GCC (Release), Clang (Debug) and Ninja. On Windows
+it also checks MSVC (x64 Release) when the Visual Studio C++ tools are
+detected. Each compiler has its own directory under `build/compilers/`.
+
+Use `-DONLY=msvc`, `-DONLY=gcc` or `-DONLY=clang` to require just one
+compiler. For example, to run the MSVC tests in regular PowerShell with
+Visual Studio or Build Tools and the Desktop development with C++ workload,
+use a CMake version that supports the installed Visual Studio generator.
+
+```powershell
+cmake -DONLY=msvc -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+```
+
+You can supply compiler paths before `-P`. In a Visual Studio Developer
+PowerShell session you can also select `cl.exe` directly using Ninja.
+
+```powershell
+cmake "-DGXX=C:/Tools/bin/g++.exe" "-DCLANGXX=C:/Tools/bin/clang++.exe" -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+cmake -DONLY=msvc "-DMSVC_CXX=$((Get-Command cl.exe).Source)" -DRUN_TESTS=ON -P cmake/CheckCompilers.cmake
+```
+
 ### Serial performance baseline
 
 With `NABLANET_BUILD_EXAMPLES=ON`, the `nablanet_concurrency_benchmark` target
@@ -109,6 +141,280 @@ symbols live in `namespace nablanet`:
 
 const nablanet::MLP network = nablanet::make_mlp({2, 3, 1}, 7);
 ```
+
+## SGD and momentum
+
+`make_sgd()` uses plain SGD. Select a momentum mode through `SGDOptions`.
+
+```cpp
+using namespace nablanet;
+
+SGDOptions options;
+options.learning_rate_schedule = [](std::size_t) { return 0.01; };
+options.momentum_mode = MomentumMode::Nesterov;
+options.momentum = 0.9;
+const OptimizerSpec optimizer = make_sgd(options);
+```
+
+Let `g` be the supplied batch gradient, `mu` the momentum coefficient, and
+`d` the dampening. After each reset the first momentum buffer is the full
+gradient, `v = g`. On subsequent steps, `v = mu * v_previous + (1 - d) * g`.
+The buffer stores gradients independently of the learning rate.
+
+| Mode | Direction used for the update | Dampening |
+| --- | --- | --- |
+| `None` (default) | `g` | Zero |
+| `Classical` | `v` | Any value in `[0, 1]`, default zero |
+| `Nesterov` | `g + mu * v` | Zero |
+
+All three modes subtract the current scheduled rate times the direction from
+each weight and bias. The schedule starts at index zero and advances after a
+successful update. The coefficient defaults to `0.5` and must be in `[0, 1)`.
+It is inactive in plain SGD. Nesterov requires a positive coefficient and uses
+the gradient at the current parameters. A rejected step preserves the
+parameters, momentum buffer, and schedule index.
+
+`make_momentum_sgd()` and `Optimizers::MomentumSGD` select classical momentum
+with zero dampening and retain the `MomentumSGD` report name.
+
+## Inspecting an optimizer
+
+`OptimizerSpec::traits` describes the method. `configuration<T>()` returns
+a read-only pointer to the options its factory uses. For example, plain SGD
+advertises Nesterov support even when its selected mode is `None`.
+
+```cpp
+const auto spec = nablanet::make_sgd();
+const bool can_use_nesterov = spec.traits.supports_nesterov_momentum;
+const auto* options = spec.configuration<nablanet::SGDOptions>();
+const auto active_mode = options->momentum_mode;  // MomentumMode::None
+```
+
+| Built-in methods | Objective reevaluation in a step | Requires curvature products | Batching | Proximal updates |
+| --- | --- | --- | --- | --- |
+| SGD modes, AdaGrad, RMSProp, Adam, AdamW, CAdamW | Loss at the updated parameters for reporting | No | Full, mini-batch, or stochastic | Supported |
+| L-BFGS | Trial points in a line search | No | Deterministic full batch | Unsupported |
+| Newton-CG | Trial points in a line search | Yes, exact Hessian-vector products | Deterministic full batch | Unsupported |
+
+All built-ins require gradients. Each accepts the network's per-layer
+coordinates without requiring matrix-shaped parameter blocks. Both line-search
+methods report `requires_trial_evaluations()` and require smooth regularizers.
+The scheduled methods advertise learning-rate
+schedule support. AdamW and CAdamW advertise decoupled weight decay even when
+the configured coefficient is zero. The existing `requirement` and
+`supports_proximal` fields expose the batching and proximal contracts.
+
+Configuration queries neither construct an optimizer nor evaluate a schedule.
+Use each built-in's options type, including `SGDOptions` for the legacy
+momentum factory. A mismatched type or an opaque custom factory returns
+`nullptr`. The pointer is valid while the spec and its factory are in place.
+Custom optimizers can pass their traits to `make_custom_optimizer` and wrap
+their factory in `ConfiguredOptimizerFactory<MyOptions>` to expose their
+own options. Traits describe the optimizer step. The trainer also computes
+gradients for its reports and stopping conditions.
+
+### Live schedules
+
+`instance->schedule(key)` borrows the callable that `step()` uses. Lookup never
+evaluates it. `instance->properties().current_step_size` holds the scalar from
+the last accepted update. An explicit call through the pointer can advance a
+stateful callback and affect later updates. Each built-in instance owns its
+callable objects, and their addresses remain valid across reset until destruction.
+
+```cpp
+using namespace nablanet;
+
+SGDOptions options;
+options.momentum_mode = MomentumMode::Nesterov;
+options.learning_rate_schedule = [](std::size_t i) { return 0.1 / (1.0 + i); };
+options.momentum_schedule = [](std::size_t i) { return i < 10 ? 0.5 : 0.9; };
+auto instance = make_sgd(options).make();
+const LearningRateSchedule* rate = instance->schedule(schedules::learning_rate);
+const Schedule<double>* momentum = instance->schedule(schedules::momentum);
+
+AdamWOptions adamw;
+adamw.weight_decay_schedule = [](std::size_t i) { return i < 10 ? 0.0 : 0.01; };
+auto cautious = with_cautious(make_adamw(adamw)).make();
+const auto* decay = cautious->schedule(schedules::weight_decay);
+```
+
+| Key | Active on | Valid callback result |
+| --- | --- | --- |
+| `schedules::learning_rate` | Scheduled first-order methods | Positive and finite |
+| `schedules::momentum` | Classical or Nesterov SGD with a momentum callback | Classical `[0, 1)`, Nesterov `(0, 1)` |
+| `schedules::weight_decay` | AdamW or CAdamW with a weight-decay callback | Nonnegative and finite |
+
+A coefficient callback overrides its fixed scalar. A fixed coefficient or an
+unsupported key returns `nullptr`. Plain SGD leaves momentum inactive. Wolfe
+methods choose the step by line search and return `nullptr` for the learning-rate
+key. The spec flags `supports_learning_rate_schedule`, `supports_momentum_schedule`,
+and `supports_weight_decay_schedule` describe the method's capabilities.
+
+Built-ins evaluate the learning rate first and then the active coefficient,
+once each per attempted update that reaches them. Both receive the same
+zero-based update index. Nesterov reuses that momentum for the buffer and
+the lookahead term. AdamW applies that decay to the updated weights and any
+enabled biases, including coordinates suppressed by cautious masking. A
+callback exception or invalid value leaves parameters, optimizer buffers,
+the accepted size, and the index intact. A retry uses the same index. Reset
+restarts the index at zero. Callback captures retain their own state.
+
+Custom optimizers can publish a key in a shared header using a distinct tag
+and the full function signature. For example, an integer schedule for a solver's
+iteration budget uses the same lookup as a learning rate. Custom signatures
+can also take inputs such as the current loss.
+
+```cpp
+namespace solver {
+struct IterationBudgetTag;
+inline constexpr nablanet::ScheduleKey<IterationBudgetTag, std::size_t(std::size_t)> iteration_budget{};
+}
+
+// Members of an Optimizer subclass. Its step() calls budget_(update_index).
+nablanet::Schedule<std::size_t> budget_ = [](std::size_t i) { return i < 10 ? 4u : 8u; };
+void query_schedules(nablanet::ScheduleQuery& query) const noexcept override {
+    query.match(solver::iteration_budget, budget_);
+}
+
+// On a live instance, including one returned by make_custom_optimizer.
+const auto* budget = instance->schedule(solver::iteration_budget);
+```
+
+### Values used by the last accepted step
+
+`properties().current_momentum` and `properties().current_weight_decay` are
+optional scalars like `current_step_size`. Both fixed coefficients and values
+from callbacks are captured. A coefficient of zero is present. Plain SGD
+leaves momentum empty, and plain Adam leaves weight decay empty.
+
+```cpp
+const auto& state = instance->properties();
+const auto momentum_used = state.current_momentum;
+const auto decay_used = state.current_weight_decay;
+const auto* rate_used = state.last_schedule_value(schedules::learning_rate);
+```
+
+These queries read the accepted step's values without calling any schedule.
+Before the first acceptance and after reset, the values are empty. A rejected
+or throwing attempt preserves the previous accepted values. An accepted step
+replaces them, so a value omitted by that step becomes empty. The training
+report exposes the same queries on `report.optimizer_properties` even with
+`record_history = false`.
+
+Custom optimizers report the value they used on their `TrainingStepResult`.
+For example, a solver can record its integer budget before committing the
+parameter update.
+
+```cpp
+// Inside the custom step, use budget_used for the solve.
+const auto budget_used = budget_(update_index);
+result.record_schedule_value(solver::iteration_budget, budget_used);
+
+// After the step, this is a const std::size_t*.
+const auto* used = instance->properties().last_schedule_value(solver::iteration_budget);
+```
+
+Use the same reporting call with `schedules::momentum` or
+`schedules::weight_decay` to populate the named fields. Built-in scheduled
+methods also report `schedules::learning_rate`. A custom method that scales a
+scheduled rate can report the original rate under that key and put the final
+multiplier in `effective_step_size`. A Wolfe step reports its accepted step
+size and leaves the learning-rate key empty. Typed lookups return `nullptr`
+for an absent key. A pointer borrows from its properties snapshot. Copy the
+properties to keep that snapshot across later updates or reset.
+
+## Clipping and cautious updates
+
+Clipping bounds the batch gradient. Cautious masking acts later, on the
+optimizer's proposed direction. Both are optional. For example, this run
+uses cautious AdamW with a global L2 bound and a tighter bound on the first
+layer's weights.
+
+```cpp
+using namespace nablanet;
+
+TrainingConfig config;
+config.batch_mode = BatchMode::MiniBatch;
+config.batch_size = 32;
+config.gradient_clipping.global = {.max_value = 2.0, .max_norm = 1.0};
+config.gradient_clipping.groups.push_back({
+    {{0, ParameterKind::Weights}}, {.max_norm = 0.25}
+});
+
+const auto optimizer = with_cautious(make_adamw());
+const auto report = train(network, dataset, optimizer, config, objective);
+const auto& state = report.optimizer_properties;
+// state.cautious, state.batch_mode, state.batch_size, state.current_step_size
+```
+
+Each update uses this order.
+
+1. Accumulate the samples in the selected batch, average their data gradients,
+   and add the objective's regularization gradient once. Gradient-tolerance
+   stopping uses the L2 norm at this point.
+2. Clamp each coordinate to the global absolute-value limit. Within each group,
+   apply its value limit, then rescale all its coordinates together to satisfy
+   its L2 bound. Apply the global L2 bound last, across every weight and bias.
+3. The optimizer uses the transformed gradient to construct its direction,
+   including any momentum, moments, preconditioning, or Newton-CG solve.
+   If cautious mode is enabled, mask the direction before selecting or applying
+   the step size. The optimizer commits its pending state on an accepted update.
+4. Apply the scaled direction. AdamW applies decoupled decay to the resulting
+   weights and, if configured, biases. The trainer then applies any proximal
+   regularizer once using the accepted step size and records the resulting loss.
+
+A group can combine weight and bias blocks from several zero-indexed layers.
+Blocks must be disjoint. Unlisted blocks receive the global limits. An omitted
+limit is disabled. A limit of zero sets the selected coordinates to zero. Limits must be
+finite and nonnegative. For a manually accumulated gradient, call
+`clip_gradients(gradient, limits)` once after the final reduction.
+
+The cautious rule keeps coordinates where a proposed move strictly descends
+along the current gradient coordinate. For a direction subtracted from the
+parameters, the signs must agree. A zero gradient or direction is inactive.
+Survivors are multiplied by `N / (active + epsilon)`, counting all weights
+and biases together. The positive `epsilon` defaults to `1.0`. This scales
+even a fully active direction by `N / (N + epsilon)`. With zero survivors,
+the direction is zero. Momentum and moments still use every clipped gradient
+coordinate. Decay and proximal terms can still move a masked coordinate.
+`make_cadamw()` retains its name, options, and behavior and uses this same rule.
+
+L-BFGS and Newton-CG search along the masked direction. Wolfe slopes use the
+true objective gradients at the original and trial points. L-BFGS forms secant
+pairs from accepted displacements and true gradient differences. Newton-CG uses
+the clipped gradient as its right-hand side and the objective's actual HVP.
+The training report records the raw pre-update L2 norm when clipping is enabled.
+A raw norm larger than a `double` can represent is reported as positive infinity.
+
+### Capabilities, configuration, and accepted steps
+
+| Question | Query |
+| --- | --- |
+| Can this method use cautious masking or a given batch mode? | `spec.traits.supports_cautious_masking`, `spec.supports_batch_mode(mode)` |
+| Is masking enabled on this spec, and with which epsilon? | `spec.cautious()`, `spec.cautious_epsilon()` |
+| Which mode did training use, and how many samples were in the last accepted batch? | `report.optimizer_properties.batch_mode`, `.batch_size` |
+| What step size actually ran? | `instance->properties().current_step_size` or `report.optimizer_properties.current_step_size` |
+| How many updates succeeded, and which sizes were used? | `instance->properties().completed_steps`, `report.step_sizes` |
+
+The step size is the last accepted scheduled rate or line-search multiplier.
+It is empty before the first update, after reset, and when the last accepted
+custom step supplied no size. Failed attempts preserve the previous accepted
+state. Queries never call a schedule. The report keeps the latest properties
+even when `record_history` is off. With history enabled, it stores one optional
+size per accepted step.
+
+Batch mode comes from `TrainingConfig`. A final one-sample mini-batch still
+reports `MiniBatch` with size one. When stepping manually, supply
+`OptimizerContext::batch_mode` if the mode is known. Reset clears the live
+batch observations while retaining the cautious configuration.
+
+Custom optimizers can declare supported modes through `OptimizerTraits::batch_modes`.
+To support cautious updates, set `supports_cautious_masking` and call the protected
+`mask_direction(direction, context.current_gradient)` before trial evaluation,
+decay, or state commitment. Pass `DirectionConvention::Add` for a displacement
+added to the parameters. `context.objective_gradient()` supplies the derivative
+for line-search tests. The standalone `apply_cautious_mask` is also available
+from `<nablanet/gradient_transforms.hpp>`.
 
 ## Standalone norms
 

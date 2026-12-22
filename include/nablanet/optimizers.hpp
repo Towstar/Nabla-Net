@@ -5,11 +5,16 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <iosfwd>
+#include <utility>
 #include <vector>
 
+#include "gradient_transforms.hpp"
 #include "objective_functions.hpp"
+#include "schedules.hpp"
 
 namespace nablanet {
 
@@ -17,6 +22,42 @@ enum class OptimizerRequirement {
     MiniBatchCompatible,
     DeterministicFullBatch
 };
+
+enum class BatchMode { FullBatch, MiniBatch, Stochastic };
+
+struct BatchModeSupport {
+    bool full_batch{true};
+    bool mini_batch{true};
+    bool stochastic{true};
+};
+
+/// Live observations. Coefficients belong to the last accepted update.
+struct OptimizerProperties {
+    bool cautious{};
+    std::optional<double> cautious_epsilon{};
+    std::optional<BatchMode> batch_mode{};
+    std::optional<std::size_t> batch_size{};
+    std::size_t completed_steps{};
+    std::optional<double> current_step_size{};
+    std::optional<double> current_momentum{};
+    std::optional<double> current_weight_decay{};
+    detail::AdditionalScheduleValues additional_schedule_values{};
+
+    /// Borrow a reported value from this snapshot. Missing values return nullptr.
+    template<class Tag, class Signature>
+    [[nodiscard]] const typename ScheduleKey<Tag, Signature>::value_type*
+    last_schedule_value(ScheduleKey<Tag, Signature> key) const noexcept {
+        if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::MomentumTag>>)
+            return current_momentum ? &*current_momentum : nullptr;
+        else if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::WeightDecayTag>>)
+            return current_weight_decay ? &*current_weight_decay : nullptr;
+        else
+            return additional_schedule_values.find(key);
+    }
+};
+
+struct OptimizerSpec;
+namespace detail { struct CautiousFactory; }
 
 /// <summary>
 /// Direct data members of <c>OptimizerContext</c>:
@@ -34,9 +75,50 @@ struct OptimizerContext {
     double current_loss{};
     NetworkGradients current_gradient;
     BatchExecutionOptions execution{};
+    std::optional<BatchMode> batch_mode{};
+    // When clipping is active, the true derivative used for Wolfe tests and secant pairs.
+    const NetworkGradients* unclipped_gradient{};
+
+    const NetworkGradients& objective_gradient() const noexcept {
+        return unclipped_gradient ? *unclipped_gradient : current_gradient;
+    }
 };
 
-class Optimizer {
+class Optimizer;
+
+namespace detail {
+
+// Keep the original virtual signatures available to existing subclasses.
+// New subclasses override the _impl hooks instead. The defaults dispatch
+// to the original virtuals without going back through the public entry points.
+class OptimizerHooks {
+protected:
+    virtual void reset_impl(const MLP& network) { reset(network); }
+    virtual TrainingStepResult step_impl(OptimizerContext& context) { return step(context); }
+
+private:
+    virtual void reset(const MLP&) {
+        throw std::logic_error("Optimizer must implement reset_impl or reset.");
+    }
+    virtual TrainingStepResult step(OptimizerContext&) {
+        throw std::logic_error("Optimizer must implement step_impl or step.");
+    }
+};
+
+// A separate name scope lets Optimizer expose nonvirtual calls with the
+// same signatures as the old overrides. This base is public for member
+// pointers like &Optimizer::step, but only Optimizer can construct it.
+class OptimizerCalls {
+    friend class nablanet::Optimizer;
+    OptimizerCalls() = default;
+    ~OptimizerCalls() = default;
+    void reset(const MLP& network);
+    TrainingStepResult step(OptimizerContext& context);
+};
+
+} // namespace detail
+
+class Optimizer : private detail::OptimizerHooks, public detail::OptimizerCalls {
 public:
     /// <summary>
     /// Destroys an optimizer through its polymorphic interface.
@@ -48,19 +130,108 @@ public:
     /// </summary>
     virtual const char* name() const noexcept = 0;
 
-    /// <summary>
-    /// Resets state for a new network or training run.
-    /// </summary>
-    virtual void reset(const MLP& network) = 0;
+    /// Reset algorithm state, then clear observations while retaining configuration.
+    using detail::OptimizerCalls::reset;
 
-    /// <summary>
-    /// Performs one optimizer update using the supplied training context.
-    /// </summary>
-    virtual TrainingStepResult step(OptimizerContext& context) = 0;
+    /// Publish the result only when the algorithm accepts the update.
+    using detail::OptimizerCalls::step;
+
+    const OptimizerProperties& properties() const noexcept { return properties_; }
+
+    /// Borrows the live callback without evaluating it. A missing or inactive
+    /// schedule returns nullptr. Built-in references remain valid across reset.
+    template<class Tag, class Signature>
+    [[nodiscard]] const std::function<Signature>* schedule(ScheduleKey<Tag, Signature> key) const noexcept {
+        ScheduleQuery query(typeid(key));
+        query_schedules(query);
+        return static_cast<const std::function<Signature>*>(query.callback_);
+    }
+
+protected:
+    /// Implement algorithm-specific state and updates here. During step_impl,
+    /// properties().completed_steps is the zero-based index of this attempt.
+    using detail::OptimizerHooks::reset_impl;
+    using detail::OptimizerHooks::step_impl;
+
+    /// Match each active key with the same stored callable used for updates.
+    virtual void query_schedules(ScheduleQuery&) const noexcept {}
+
+    /// Apply to the proposed direction before trial evaluations, decay, or committing state.
+    void mask_direction(NetworkGradients& direction, const NetworkGradients& gradient,
+                        DirectionConvention convention = DirectionConvention::Subtract) const {
+        if (properties_.cautious_epsilon)
+            apply_cautious_mask(direction, gradient, *properties_.cautious_epsilon, convention);
+    }
+
+private:
+    friend class detail::OptimizerCalls;
+    friend struct detail::CautiousFactory;
+    OptimizerProperties properties_{};
 };
 
 // stores a function that creates a new optimizer instance
 using OptimizerFactory = std::function<std::unique_ptr<Optimizer>()>;
+
+/// Objective evaluations performed by step() after receiving the current loss
+/// and gradient. LineSearch uses trial evaluations to select an update.
+enum class ObjectiveReevaluation { None, PostUpdateLoss, LineSearch };
+
+/// Method requirements and optional features, independent of the options
+/// chosen for a particular run. Batching and proximal support are on the spec.
+struct OptimizerTraits {
+    bool requires_gradients{true};
+    ObjectiveReevaluation objective_reevaluation{ObjectiveReevaluation::None};
+    bool requires_matrix_parameters{};
+    bool requires_curvature_products{};
+    bool requires_smooth_regularizers{};
+    bool supports_learning_rate_schedule{};
+    bool supports_classical_momentum{};
+    bool supports_nesterov_momentum{};
+    bool supports_dampening{};
+    bool supports_decoupled_weight_decay{};
+    bool supports_cautious_masking{};
+    BatchModeSupport batch_modes{};
+    bool supports_momentum_schedule{};
+    bool supports_weight_decay_schedule{};
+
+    bool requires_objective_reevaluation() const noexcept {
+        return objective_reevaluation != ObjectiveReevaluation::None;
+    }
+
+    bool requires_trial_evaluations() const noexcept {
+        return objective_reevaluation == ObjectiveReevaluation::LineSearch;
+    }
+};
+
+namespace detail {
+// Only cautious specs need to set a policy on the freshly created optimizer.
+struct CautiousFactory {
+    OptimizerFactory create;
+    double epsilon;
+    std::unique_ptr<Optimizer> operator()() const;
+};
+} // namespace detail
+
+/// Keeps the inspectable options and the options used for construction in
+/// one place. Custom optimizers can use this with their own options type.
+template<class Options>
+class ConfiguredOptimizerFactory {
+public:
+    using Create = std::function<std::unique_ptr<Optimizer>(const Options&)>;
+
+    ConfiguredOptimizerFactory(Options options, Create create)
+        : options_(std::move(options)), create_(std::move(create)) {
+        if (!create_) throw std::invalid_argument("Optimizer factory cannot be empty.");
+    }
+
+    const Options& options() const noexcept { return options_; }
+    std::unique_ptr<Optimizer> operator()() const { return create_(options_); }
+
+private:
+    friend OptimizerSpec with_cautious(OptimizerSpec, double);
+    Options options_;
+    Create create_;
+};
 
 /// <summary>
 /// Direct data members of <c>OptimizerSpec</c>:
@@ -76,21 +247,44 @@ struct OptimizerSpec {
     };
     OptimizerFactory make;
     bool supports_proximal{ false };
+    OptimizerTraits traits{};
+
+    bool supports_batch_mode(BatchMode mode) const noexcept;
+    std::optional<double> cautious_epsilon() const noexcept {
+        if (const auto* factory = make.target<detail::CautiousFactory>()) return factory->epsilon;
+        return std::nullopt;
+    }
+    bool cautious() const noexcept { return cautious_epsilon().has_value(); }
+
+    /// Returns the factory's options without creating an optimizer or calling
+    /// a schedule. Returns nullptr for another type or an opaque custom factory.
+    template<class Options>
+    const Options* configuration() const noexcept {
+        const auto* policy = make.target<detail::CautiousFactory>();
+        const auto& create = policy ? policy->create : make;
+        const auto* factory = create.target<ConfiguredOptimizerFactory<Options>>();
+        return factory ? &factory->options() : nullptr;
+    }
 };
 
-using LearningRateSchedule =
-std::function<double(std::size_t update_index)>;
+/// Returns a copy with cautious masking enabled. The original spec is unaffected.
+OptimizerSpec with_cautious(OptimizerSpec optimizer, double epsilon = 1.0);
 
-/// <summary>
-/// Direct data members of <c>SGDOptions</c>:
-/// <para><c>learning_rate_schedule</c> (<c>LearningRateSchedule</c>).</para>
-/// </summary>
+enum class MomentumMode { None, Classical, Nesterov };
+
+/// With momentum, the first buffer is the full gradient. Subsequent buffers
+/// are momentum * previous + (1 - dampening) * gradient. Classical SGD uses
+/// the buffer directly. Nesterov uses gradient + momentum * buffer.
 struct SGDOptions {
     LearningRateSchedule learning_rate_schedule{
         [](std::size_t) {
             return 0.01;
         }
     };
+    MomentumMode momentum_mode{MomentumMode::None};
+    double momentum{0.5};  // Used by Classical and Nesterov.
+    double dampening{0.0}; // [0, 1] for Classical. Must be zero otherwise.
+    Schedule<double> momentum_schedule{}; // Overrides momentum for active momentum modes.
 };
 
 /// <summary>
@@ -106,6 +300,7 @@ struct MomentumSGDOptions {
     };
 
     double momentum{ 0.5 };
+    Schedule<double> momentum_schedule{};
 };
 
 /// <summary>
@@ -177,6 +372,7 @@ struct AdamWOptions {
 
     double weight_decay{ 0.01 };
     bool decay_biases{ false };
+    Schedule<double> weight_decay_schedule{}; // Overrides weight_decay when supplied.
 };
 
 /// <summary>
@@ -202,6 +398,7 @@ struct CAdamWOptions {
     double weight_decay{ 0.01 };
     bool decay_biases{ false };
     double cautious_epsilon{ 1.0 };
+    Schedule<double> weight_decay_schedule{};
 };
 
 /// Selects how L-BFGS handles an Armijo-only line-search result.
@@ -237,7 +434,7 @@ OptimizerSpec make_sgd(
 );
 
 /// <summary>
-/// Creates a momentum stochastic-gradient-descent optimizer specification.
+/// Compatibility entry point for classical SGD with zero dampening.
 /// </summary>
 OptimizerSpec make_momentum_sgd(MomentumSGDOptions options = {});
 
@@ -288,12 +485,6 @@ namespace Optimizers {
     extern const OptimizerSpec LBFGS;
 }
 
-enum class BatchMode {
-    FullBatch,
-    MiniBatch,
-    Stochastic
-};
-
 enum class TrainingStopReason {
     NotStarted,
     MaxIterations,
@@ -303,12 +494,14 @@ enum class TrainingStopReason {
     OptimizerStopped
 };
 
+class TrainingObserver;
+
 /// <summary>
 /// <para>BatchMode : FullBatch, MiniBatch, or Stochastic</para>
 /// <para>Batch Size : Size of Training Batch</para>
 /// <para>Max Iterations (Optional) : Maximum Number of Training Iterations</para>
 /// <para>Max Epochs (Optional, Default 1) : Maxmimum Number of Training Epochs (Full Passes Through Dataset)</para>
-/// <para>Gradient Tolerance (Optional) : Epsilon for Infinity Norm of Gradient </para>
+/// <para>Gradient Tolerance (Optional) : Threshold for the batch objective gradient L2 norm before clipping.</para>
 /// <para>Parameter Change Tolerance (Optional) : Epsilon for Infinity Norm of Step</para>
 /// <para>Shuffle (Default False) : To Shuffle Dataset or Not</para>
 /// <para>Shuffle Seed (Default 0) : Seed for Shuffling</para>
@@ -332,6 +525,9 @@ struct TrainingConfig {
     bool record_history{ true };
     // Passed through all built-in optimizer, line-search, and HVP evaluations.
     BatchExecutionOptions execution{};
+    GradientClipping gradient_clipping{};
+    // Optional, borrowed for the synchronous duration of train(). See train.hpp.
+    TrainingObserver* observer{};
 };
 
 /// <summary>
@@ -342,9 +538,9 @@ struct TrainingConfig {
 /// <para>Steps: Number of steps taken</para>
 /// <para>Initial Loss: The initial loss</para>
 /// <para>Final Loss: The final loss after training</para>
-/// <para>Final Gradient Norm: The infinity norm of the gradient vector</para>
+/// <para>Final Gradient Norm: The L2 norm of the last batch gradient, measured before clipping.</para>
 /// <para>Final Parameter Change: The final change in parameter</para>
-/// <para>Losses: Vector of doubles of actual individual losses, size of [ToDo]</para>
+/// <para>Losses: One post-update batch loss per accepted step when history is enabled.</para>
 /// <para>Gradient Norms: Vector of the Gradient Norms</para>
 /// <para>Parameter Changes: Vector of the Parameter Changes</para>
 /// </summary>
@@ -363,6 +559,8 @@ struct TrainingReport {
     std::vector<double> losses;
     std::vector<double> gradient_norms;
     std::vector<double> parameter_changes;
+    OptimizerProperties optimizer_properties{};
+    std::vector<std::optional<double>> step_sizes;
 };
 
 /// <summary>
@@ -372,7 +570,8 @@ OptimizerSpec make_custom_optimizer(
     std::string name,
     OptimizerRequirement requirement,
     OptimizerFactory factory,
-    bool supports_proximal = false
+    bool supports_proximal = false,
+    OptimizerTraits traits = {}
 );
 
 /// <summary>

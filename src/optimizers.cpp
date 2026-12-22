@@ -1,5 +1,9 @@
 #include "../include/nablanet/optimizers.hpp"
 #include "detail/wolfe_analysis.hpp"
+#include "detail/execution.hpp"
+#include "detail/gradient_transforms.hpp"
+#include "detail/train.hpp"
+#include "detail/validation.hpp"
 
 #include <cmath>
 #include <cctype>
@@ -7,942 +11,137 @@
 #include <ostream>
 #include <stdexcept>
 #include <utility>
-#include <iostream>
-#include <ranges>
 #include <algorithm>
 
 namespace nablanet {
+
+void detail::OptimizerCalls::reset(const MLP& network) {
+    auto& optimizer = static_cast<Optimizer&>(*this);
+    optimizer.reset_impl(network);
+    auto& state = optimizer.properties_;
+    state = {
+        .cautious = state.cautious,
+        .cautious_epsilon = state.cautious_epsilon
+    };
+}
+
+TrainingStepResult detail::OptimizerCalls::step(OptimizerContext& context) {
+    auto& optimizer = static_cast<Optimizer&>(*this);
+    auto result = optimizer.step_impl(context);
+    if (result.updated) {
+        auto& state = optimizer.properties_;
+        state.batch_mode = context.batch_mode;
+        state.batch_size = context.batch.size();
+        state.current_step_size = result.effective_step_size;
+        state.current_momentum = result.effective_momentum;
+        state.current_weight_decay = result.effective_weight_decay;
+        state.additional_schedule_values = result.additional_schedule_values;
+        ++state.completed_steps;
+    }
+    return result;
+}
+
+std::unique_ptr<Optimizer> detail::CautiousFactory::operator()() const {
+    auto instance = create();
+    if (instance) {
+        instance->properties_.cautious = true;
+        instance->properties_.cautious_epsilon = epsilon;
+    }
+    return instance;
+}
+
+bool OptimizerSpec::supports_batch_mode(BatchMode mode) const noexcept {
+    const auto& modes = traits.batch_modes;
+    switch (mode) {
+    case BatchMode::FullBatch: return modes.full_batch;
+    case BatchMode::MiniBatch: return modes.mini_batch && requirement != OptimizerRequirement::DeterministicFullBatch;
+    case BatchMode::Stochastic: return modes.stochastic && requirement != OptimizerRequirement::DeterministicFullBatch;
+    }
+    return false;
+}
+
+OptimizerSpec with_cautious(OptimizerSpec optimizer, double epsilon) {
+    validate_optimizer_spec(optimizer);
+    detail::require_positive(epsilon, "Cautious epsilon");
+    if (!optimizer.traits.supports_cautious_masking)
+        throw std::invalid_argument("Optimizer must support cautious direction masking.");
+    auto* policy = optimizer.make.target<detail::CautiousFactory>();
+    auto create = policy ? std::move(policy->create) : std::move(optimizer.make);
+    // The compatibility options expose a second view of the same setting.
+    if (auto* legacy = create.target<ConfiguredOptimizerFactory<CAdamWOptions>>())
+        legacy->options_.cautious_epsilon = epsilon;
+    optimizer.make = detail::CautiousFactory{std::move(create), epsilon};
+    return optimizer;
+}
 
 #pragma region Optimizer Implementations and Factories
 
 namespace
 {
 
-    class SGDOptimizer final : public Optimizer
-    {
-    public:
-        explicit SGDOptimizer(LearningRateSchedule schedule)
-            : learning_rate_schedule_(std::move(schedule))
-        {
-            if (!learning_rate_schedule_) {
-                throw std::invalid_argument(
-                    "SGD learning-rate schedule cannot be empty."
-                );
-            }
-        }
-
-        const char* name() const noexcept override
-        {
-            return "SGD";
-        }
-
-        void reset(const MLP& network) override
-        {
-            validate_network(network);
-            update_index_ = 0;
-        }
-
-        TrainingStepResult step(OptimizerContext& context) override
-        {
-            validate_network(context.network);
-            validate_objective_config(context.objective);
-
-            if (context.batch.empty()) {
-                throw std::invalid_argument(
-                    "SGD batch cannot be empty."
-                );
-            }
-
-            validate_gradients_like(
-                context.network,
-                context.current_gradient
-            );
-
-            if (!std::isfinite(context.current_loss)) {
-                throw std::invalid_argument(
-                    "Current loss must be finite."
-                );
-            }
-
-            return _step(context);
-        }
-
-    private:
-        LearningRateSchedule learning_rate_schedule_;
-        std::size_t update_index_{};
-
-        TrainingStepResult _step(OptimizerContext& context)
-        {
-            const double learning_rate =
-                learning_rate_schedule_(update_index_);
-
-            if (!learning_rate_is_valid(learning_rate)) {
-                throw std::invalid_argument(
-                    "Learning-rate schedule produced an invalid rate."
-                );
-            }
-
-            TrainingStepResult result{};
-            result.previous_loss = context.current_loss;
-            result.gradient_norm =
-                gradient_l2_norm(context.current_gradient);
-            result.effective_step_size = learning_rate;
-
-            MLP candidate = context.network;
-
-            apply_gradient(
-                candidate,
-                context.current_gradient,
-                learning_rate
-            );
-
-            result.new_loss = objective_loss(
-                candidate,
-                context.batch,
-                context.objective,
-                context.execution
-            );
-
-            context.network = std::move(candidate);
-            ++update_index_;
-
-            result.updated = true;
-            return result;
-        }
+    constexpr OptimizerTraits scheduled_traits{
+        .objective_reevaluation = ObjectiveReevaluation::PostUpdateLoss,
+        .supports_learning_rate_schedule = true,
+        .supports_cautious_masking = true
     };
 
-    class MomentumSGDOptimizer final : public Optimizer
-    {
-    public:
-        explicit MomentumSGDOptimizer(LearningRateSchedule schedule, double momentum_coefficient=0.5)
-            : learning_rate_schedule_(std::move(schedule))
-        {
-            if (!learning_rate_schedule_) {
-                throw std::invalid_argument(
-                    "Momentum SGD learning-rate schedule cannot be empty."
-                );
-            }
-            if (momentum_coefficient < 0 || momentum_coefficient >= 1)
-                throw std::invalid_argument("Momentum coefficient must be in the range [0,1).");
-            if (!std::isfinite(momentum_coefficient))
-                throw std::invalid_argument("Momentum coefficient must be finite.");
-            _momentum_coefficient = momentum_coefficient;
-        }
-
-        const char* name() const noexcept override
-        {
-            return "MomentumSGD";
-        }
-
-        void reset(const MLP& network) override
-        {
-            validate_network(network);
-            _velocity = make_zero_gradients_like(network);
-            update_index_ = 0;
-        }
-
-        TrainingStepResult step(OptimizerContext& context) override
-        {
-            validate_network(context.network);
-            validate_objective_config(context.objective);
-            validate_gradients_like(context.network, _velocity);
-
-            if (context.batch.empty()) {
-                throw std::invalid_argument(
-                    "Momentum SGD batch cannot be empty."
-                );
-            }
-
-            validate_gradients_like(
-                context.network,
-                context.current_gradient
-            );
-
-            if (!std::isfinite(context.current_loss)) {
-                throw std::invalid_argument(
-                    "Current loss must be finite."
-                );
-            }
-
-            return _step(context);
-        }
-
-    private:
-        NetworkGradients _velocity;
-        double _momentum_coefficient{};
-
-        LearningRateSchedule learning_rate_schedule_;
-        std::size_t update_index_{};
-
-        TrainingStepResult _step(OptimizerContext& context)
-        {
-            const double learning_rate =
-                learning_rate_schedule_(update_index_);
-
-            if (!learning_rate_is_valid(learning_rate)) {
-                throw std::invalid_argument(
-                    "Learning-rate schedule produced an invalid rate."
-                );
-            }
-
-            TrainingStepResult result{};
-            result.previous_loss = context.current_loss;
-            result.gradient_norm =
-                gradient_l2_norm(context.current_gradient);
-            result.effective_step_size = learning_rate;
-
-            MLP candidate = context.network;
-
-            NetworkGradients next_velocity = _velocity;
-
-            std::size_t layer_idx = 0;
-
-            for (LayerGradients& next_layer : next_velocity.layers) {
-                const LayerGradients& old_layer = _velocity.layers[layer_idx];
-                const LayerGradients& gradient_layer = context.current_gradient.layers[layer_idx];
-
-                for (std::size_t idx = 0; idx < next_layer.weights.size(); idx++)
-                    next_layer.weights[idx] = _momentum_coefficient * old_layer.weights[idx] + gradient_layer.weights[idx];
-
-                for (std::size_t idx = 0; idx < next_layer.biases.size(); idx++)
-                    next_layer.biases[idx] = _momentum_coefficient * old_layer.biases[idx] + gradient_layer.biases[idx];
-                layer_idx++;
-            }
-
-            apply_gradient(candidate, next_velocity, learning_rate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
-            result.new_loss = new_loss;
-
-            context.network = std::move(candidate);
-            _velocity = std::move(next_velocity);
-
-            update_index_++;
-
-            result.updated = true;
-            return result;
-        }
-    };
-
-    class AdaGradOptimizer final : public Optimizer
-    {
-    public:
-        explicit AdaGradOptimizer(AdaGradOptions options) {
-            if (!options.learning_rate_schedule) {
-                throw std::invalid_argument(
-                    "AdaGrad learning-rate schedule cannot be empty."
-                );
-            }
-            if (options.epsilon < 0.0 || !std::isfinite(options.epsilon))
-                throw std::invalid_argument(
-                    "Epsilon cannot be negative"
-                );
-            schedule = options.learning_rate_schedule;
-            epsilon = options.epsilon;
-        }
-        const char* name() const noexcept override {
-            return "AdaGrad";
-        }
-        void reset(const MLP& network) override {
-            validate_network(network);
-            accumulated_squared_gradient = make_zero_gradients_like(network);
-            update_index = 0;
-        }
-        TrainingStepResult step(OptimizerContext& context) override {
-
-            validate_network(context.network);
-            validate_objective_config(context.objective);
-            validate_gradients_like(context.network, context.current_gradient);
-
-            if (context.batch.empty()) {
-                throw std::invalid_argument(
-                    "Momentum SGD batch cannot be empty."
-                );
-            }
-            if (!std::isfinite(context.current_loss)) {
-                throw std::invalid_argument(
-                    "Current loss must be finite."
-                );
-            }
-
-            return _step(context);
-        }
-    private:
-        size_t update_index{ 0 };
-        NetworkGradients accumulated_squared_gradient;
-        double epsilon{ 0.01 };
-        LearningRateSchedule schedule;
-
-        TrainingStepResult _step(OptimizerContext& context) {
-
-            MLP candidate = context.network;
-            const NetworkGradients& gradient = context.current_gradient;
-
-            NetworkGradients next_accumulated = accumulated_squared_gradient;
-
-            const double learning_rate = schedule(update_index);
-
-            if (!learning_rate_is_valid(learning_rate)) {
-                throw std::invalid_argument(
-                    "Learning-rate schedule produced an invalid rate."
-                );
-            }
-
-            for (std::size_t layer_index = 0; layer_index < gradient.layers.size(); layer_index++) {
-                const LayerGradients& grad_layer = gradient.layers[layer_index];
-                LayerGradients& acx_layer = next_accumulated.layers[layer_index];
-                DenseLayer& candidate_layer = candidate.layers[layer_index];
-
-                for (std::size_t i = 0; i < grad_layer.weights.size(); i++) {
-                    const double g = grad_layer.weights[i];
-                    acx_layer.weights[i] += g * g;
-
-                    if (!std::isfinite(acx_layer.weights[i])) {
-                        throw std::overflow_error(
-                            "AdaGrad squared-gradient accumulator overflowed."
-                        );
-                    }
-
-                    const double update = learning_rate * g / (std::sqrt(acx_layer.weights[i]) + epsilon);
-                    candidate_layer.weights[i] -= update;
-                }
-
-                for (std::size_t i = 0; i < grad_layer.biases.size(); i++) {
-                    const double g = grad_layer.biases[i];
-                    acx_layer.biases[i] += g * g;
-
-                    if (!std::isfinite(acx_layer.biases[i])) {
-                        throw std::overflow_error(
-                            "AdaGrad squared-gradient accumulator overflowed."
-                        );
-                    }
-
-                    const double update = learning_rate * g / (std::sqrt(acx_layer.biases[i]) + epsilon);
-                    candidate_layer.biases[i] -= update;
-                }
-            }
-
-            validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
-
-            if (!std::isfinite(new_loss))
-                throw std::runtime_error("AdaGrad produced a non-finite loss.");
-
-            context.network = std::move(candidate);
-            accumulated_squared_gradient = std::move(next_accumulated);
-
-            update_index++;
-
-            TrainingStepResult result{};
-            result.updated = true;
-            result.previous_loss = context.current_loss;
-            result.new_loss = new_loss;
-            result.gradient_norm =
-                gradient_l2_norm(context.current_gradient);
-            result.effective_step_size = learning_rate;
-
-            return result;
-        }
-    };
-
-    class RMSPropOptimizer final : public Optimizer
-    {
-    public:
-        RMSPropOptimizer(RMSPropOptions options) {
-            if (!options.learning_rate_schedule) {
-                throw std::invalid_argument("Learning Rate Schedule must be defined.");
-            }
-            if (options.epsilon < 0.0 || !std::isfinite(options.epsilon)) {
-                throw std::invalid_argument("Epsilon must be positive and finite");
-            }
-            if (!std::isfinite(options.decay) || options.decay <= 0 || options.decay >= 1) {
-                throw std::invalid_argument("Decay must be in the range (0, 1).");
-            }
-            epsilon = options.epsilon;
-            decay = options.decay;
-            schedule = options.learning_rate_schedule;
-        }
-        const char* name() const noexcept override {
-            return "RMSProp";
-        }
-        void reset(const MLP& network) override {
-            squared_gradient_exponential_moving_average =
-                make_zero_gradients_like(network);
-
-            update_index = 0;
-        }
-        TrainingStepResult step(OptimizerContext& context) override {
-            validate_network(context.network);
-            validate_objective_config(context.objective);
-            validate_gradients_like(context.network, context.current_gradient);
-
-            if (context.batch.empty()) {
-                throw std::invalid_argument(
-                    "RMSProp batch cannot be empty."
-                );
-            }
-            if (!std::isfinite(context.current_loss)) {
-                throw std::invalid_argument(
-                    "Current loss must be finite."
-                );
-            }
-
-            return _step(context);
-        }
-    private:
-        std::size_t update_index{};
-        NetworkGradients squared_gradient_exponential_moving_average;
-        double decay;
-        double epsilon;
-        LearningRateSchedule schedule;
-
-        TrainingStepResult _step(OptimizerContext& context) {
-            const NetworkGradients& gradient = context.current_gradient;
-            MLP candidate = context.network;
-            NetworkGradients next_average = squared_gradient_exponential_moving_average;
-            const double learning_rate = schedule(update_index);
-
-            if (!learning_rate_is_valid(learning_rate)) {
-                throw std::invalid_argument(
-                    "RMSProp schedule produced an invalid learning rate."
-                );
-            }
-
-            for (std::size_t layer_index = 0; layer_index < gradient.layers.size(); layer_index++) {
-                const LayerGradients& grad_layer = gradient.layers[layer_index];
-                LayerGradients& average_layer = next_average.layers[layer_index];
-                DenseLayer& candidate_layer = candidate.layers[layer_index];
-
-                for (std::size_t i = 0; i < grad_layer.weights.size(); i++) {
-                    const double grad = grad_layer.weights[i];
-                    const double current_average = decay * average_layer.weights[i] + (1.0 - decay) * (grad * grad);
-
-                    if (!std::isfinite(current_average)) {
-                        throw std::overflow_error(
-                            "RMSProp squared-gradient average overflowed."
-                        );
-                    }
-
-                    const double update = learning_rate * grad / (std::sqrt(current_average) + epsilon);
-
-                    if (!std::isfinite(update)) {
-                        throw std::overflow_error(
-                            "RMSProp update overflowed."
-                        );
-                    }
-
-                    const double new_weight = candidate_layer.weights[i] - update;
-
-                    average_layer.weights[i] = current_average;
-                    candidate_layer.weights[i] = new_weight;
-                }
-                for (std::size_t i = 0; i < grad_layer.biases.size(); i++) {
-                    const double grad = grad_layer.biases[i];
-                    const double current_average = decay * average_layer.biases[i] + (1.0 - decay) * (grad * grad);
-                    const double update = learning_rate * grad / (std::sqrt(current_average) + epsilon);
-                    const double new_bias = candidate_layer.biases[i] - update;
-
-                    if (!std::isfinite(current_average)) {
-                        throw std::overflow_error(
-                            "RMSProp squared-gradient average overflowed."
-                        );
-                    }
-
-                    average_layer.biases[i] = current_average;
-                    candidate_layer.biases[i] = new_bias;
-                }
-            }
-            validate_network(candidate);
-
-            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
-            if (!std::isfinite(new_loss)) {
-                throw std::runtime_error("RMSProp produced a non-finite loss.");
-            }
-            context.network = std::move(candidate);
-            squared_gradient_exponential_moving_average = std::move(next_average);
-            update_index++;
-            TrainingStepResult result{};
-            result.updated = true;
-            result.previous_loss = context.current_loss;
-            result.new_loss = new_loss;
-            result.gradient_norm =
-                gradient_l2_norm(context.current_gradient);
-            result.effective_step_size = learning_rate;
-
-            return result;
-        }
-    };
-
-    /// <summary>
-    /// Designed with the intentions of combining the strengths of AdaGrad and RMSProp, Adam only requires first order gradients.
-    /// </summary>
-    class AdamOptimizer final : public Optimizer
-    {
-    public:
-        AdamOptimizer(AdamOptions options) {
-            if (!std::isfinite(options.beta1) || options.beta1 >= 1.0 || options.beta1 <= 0.0) {
-                throw std::invalid_argument("beta1 must be finite and in the range (0,1).");
-            }
-            if (!std::isfinite(options.beta2) || options.beta2 >= 1.0 || options.beta2 <= 0.0) {
-                throw std::invalid_argument("beta2 must be finite and in the range (0,1).");
-            }
-            if (!std::isfinite(options.epsilon) || options.epsilon <= 0.0) {
-                throw std::invalid_argument("Epsilon must be positive and finite.");
-            }
-            if (!options.learning_rate_schedule) {
-                throw std::invalid_argument("Learning rate schedule must be defined.");
-            }
-            beta1 = options.beta1;
-            beta2 = options.beta2;
-            epsilon = options.epsilon;
-            schedule = options.learning_rate_schedule;
-        }
-        const char* name() const noexcept override {
-            return "Adam";
-        }
-        void reset(const MLP& network) override {
-            validate_network(network);
-            first_moment = make_zero_gradients_like(network);
-            second_moment = make_zero_gradients_like(network);
-            update_index = 0;
-
-        }
-        TrainingStepResult step(OptimizerContext& context) override {
-            validate_network(context.network);
-            validate_objective_config(context.objective);
-            validate_gradients_like(context.network, first_moment);
-            validate_gradients_like(context.network, second_moment);
-            validate_gradients_like(context.network, context.current_gradient);
-            if (context.batch.empty())
-                throw std::invalid_argument("Batch size must be a positive integer.");
-            if (!std::isfinite(context.current_loss))
-                throw std::invalid_argument("Current loss must be finite.");
-            return _step(context);
-        }
-    private:
-        std::size_t update_index{};
-
-        // Roughly E[g_t]
-        NetworkGradients first_moment;
-
-        // Roughly E[(g_t)^2]
-        NetworkGradients second_moment;
-
-        double beta1;
-        double beta2;
-        double epsilon;
-        LearningRateSchedule schedule;
-        TrainingStepResult _step(OptimizerContext& context) {
-            size_t t = update_index + 1;
-            double learning_rate = schedule(update_index);
-
-            if (!std::isfinite(learning_rate) || learning_rate <= 0.0)
-                throw std::invalid_argument("Invalid learning rate. Learning rate must be positive and finite.");
-
-            // remove the pull towards zero on start
-            double bias1_correction = 1 - std::pow(beta1, t);
-            double bias2_correction = 1 - std::pow(beta2, t);
-
-            const auto& grad = context.current_gradient;
-            MLP candidate = context.network;
-
-            auto next_first_moment = first_moment;
-            auto next_second_moment = second_moment;
-
-            for (std::size_t layer_index = 0; layer_index < grad.layers.size(); layer_index++) {
-                const LayerGradients& grad_layer = grad.layers[layer_index];
-                DenseLayer& candidate_layer = candidate.layers[layer_index];
-
-                for (std::size_t i = 0; i < grad_layer.weights.size(); i++) {
-                    const double weight_grad_i = grad_layer.weights[i];
-                    next_first_moment.layers[layer_index].weights[i] = beta1 * first_moment.layers[layer_index].weights[i] + (1 - beta1) * weight_grad_i;
-                    next_second_moment.layers[layer_index].weights[i] = beta2 * second_moment.layers[layer_index].weights[i] + (1 - beta2) * (weight_grad_i * weight_grad_i);
-                    double bias_corrected_first_moment = next_first_moment.layers[layer_index].weights[i] / bias1_correction;
-                    double bias_corrected_second_moment = next_second_moment.layers[layer_index].weights[i] / bias2_correction;
-                    double update = learning_rate * (bias_corrected_first_moment) / (std::sqrt(bias_corrected_second_moment) + epsilon);
-                    candidate_layer.weights[i] -= update;
-                }
-                for (std::size_t i = 0; i < grad_layer.biases.size(); i++) {
-                    const double bias_grad_i = grad_layer.biases[i];
-                    next_first_moment.layers[layer_index].biases[i] = beta1 * first_moment.layers[layer_index].biases[i] + (1 - beta1) * bias_grad_i;
-                    next_second_moment.layers[layer_index].biases[i] = beta2 * second_moment.layers[layer_index].biases[i] + (1 - beta2) * (bias_grad_i * bias_grad_i);
-                    double bias_corrected_first_moment = next_first_moment.layers[layer_index].biases[i] / bias1_correction;
-                    double bias_corrected_second_moment = next_second_moment.layers[layer_index].biases[i] / bias2_correction;
-                    double update = learning_rate * (bias_corrected_first_moment) / (std::sqrt(bias_corrected_second_moment) + epsilon);
-                    candidate_layer.biases[i] -= update;
-                }
-            }
-            validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
-            if (!std::isfinite(new_loss)) {
-                throw std::runtime_error("Adam produced a non-finite loss.");
-            }
-            validate_gradients_like(context.network, next_first_moment);
-            validate_gradients_like(context.network, next_second_moment);
-            context.network = std::move(candidate);
-            first_moment = next_first_moment;
-            second_moment = next_second_moment;
-            update_index++;
-            TrainingStepResult result{};
-            result.updated = true;
-            result.previous_loss = context.current_loss;
-            result.new_loss = new_loss;
-            result.gradient_norm =
-                gradient_l2_norm(context.current_gradient);
-            result.effective_step_size = learning_rate;
-
-            return result;
-        }
-    };
-
-    class AdamWOptimizer final : public Optimizer
-    {
-    public:
-        explicit AdamWOptimizer(AdamWOptions options) :
-            beta1(options.beta1),
-            beta2(options.beta2),
-            epsilon(options.epsilon),
-            weight_decay(options.weight_decay),
-            decay_biases(options.decay_biases),
-            schedule(std::move(options.learning_rate_schedule)) {
-            if (!schedule)
-                throw std::invalid_argument("AdamW learning-rate schedule cannot be empty.");
-            if (!std::isfinite(beta1) ||
-                beta1 <= 0.0 ||
-                beta1 >= 1.0) {
-                throw std::invalid_argument("AdamW beta1 must be in (0,1).");
-            }
-            if (!std::isfinite(beta2) || beta2 <= 0.0 || beta2 >= 1.0) {
-                throw std::invalid_argument("AdamW beta2 must be in (0,1).");
-            }
-            if (!std::isfinite(epsilon) || epsilon <= 0.0) {
-                throw std::invalid_argument(
-                    "AdamW epsilon must be positive and finite."
-                );
-            }
-            if (!std::isfinite(weight_decay) || weight_decay < 0.0) {
-                throw std::invalid_argument("AdamW weight decay must be finite and non-negative.");
-            }
-        }
-        const char* name() const noexcept override {
-            return "AdamW";
-        }
-        void reset(const MLP& network) override {
-            validate_network(network);
-            first_moment = make_zero_gradients_like(network);
-            second_moment = make_zero_gradients_like(network);
-            update_index = 0;
-        }
-        TrainingStepResult step(OptimizerContext& context) override {
-            validate_network(context.network);
-            validate_objective_config(context.objective);
-            validate_gradients_like(context.network, first_moment);
-            validate_gradients_like(context.network, second_moment);
-            validate_gradients_like(context.network, context.current_gradient);
-            if (context.batch.empty())
-                throw std::invalid_argument("Batch size must be a positive integer.");
-            if (!std::isfinite(context.current_loss))
-                throw std::invalid_argument("Current loss must be finite.");
-            return _step(context);
-        }
-    private:
-        std::size_t update_index{};
-
-        // Roughly E[g_t]
-        NetworkGradients first_moment;
-
-        // Roughly E[(g_t)^2]
-        NetworkGradients second_moment;
-
-        double beta1;
-        double beta2;
-        double epsilon;
-        double weight_decay;
-        bool decay_biases;
-        LearningRateSchedule schedule;
-
-        TrainingStepResult _step(OptimizerContext& context) {
-            size_t t = update_index + 1;
-            double learning_rate = schedule(update_index);
-
-            if (!std::isfinite(learning_rate) || learning_rate <= 0.0)
-                throw std::invalid_argument("Invalid learning rate. Learning rate must be positive and finite.");
-
-            // remove the pull towards zero on start
-            double bias1_correction = 1 - std::pow(beta1, t);
-            double bias2_correction = 1 - std::pow(beta2, t);
-
-            const auto& grad = context.current_gradient;
-            MLP candidate = context.network;
-
-            auto next_first_moment = first_moment;
-            auto next_second_moment = second_moment;
-
-            for (std::size_t layer_index = 0; layer_index < grad.layers.size(); layer_index++) {
-                const LayerGradients& grad_layer = grad.layers[layer_index];
-                DenseLayer& candidate_layer = candidate.layers[layer_index];
-
-                for (std::size_t i = 0; i < grad_layer.weights.size(); i++) {
-                    const double weight_grad_i = grad_layer.weights[i];
-                    next_first_moment.layers[layer_index].weights[i] = beta1 * first_moment.layers[layer_index].weights[i] + (1 - beta1) * weight_grad_i;
-                    next_second_moment.layers[layer_index].weights[i] = beta2 * second_moment.layers[layer_index].weights[i] + (1 - beta2) * (weight_grad_i * weight_grad_i);
-                    double bias_corrected_first_moment = next_first_moment.layers[layer_index].weights[i] / bias1_correction;
-                    double bias_corrected_second_moment = next_second_moment.layers[layer_index].weights[i] / bias2_correction;
-                    const double adam_update = learning_rate * bias_corrected_first_moment / (std::sqrt(bias_corrected_second_moment) + epsilon);
-                    candidate_layer.weights[i] -= adam_update;
-                    candidate_layer.weights[i] -=
-                        learning_rate * weight_decay * candidate_layer.weights[i];
-                }
-                for (std::size_t i = 0; i < grad_layer.biases.size(); i++) {
-                    const double bias_grad_i = grad_layer.biases[i];
-                    next_first_moment.layers[layer_index].biases[i] = beta1 * first_moment.layers[layer_index].biases[i] + (1 - beta1) * bias_grad_i;
-                    next_second_moment.layers[layer_index].biases[i] = beta2 * second_moment.layers[layer_index].biases[i] + (1 - beta2) * (bias_grad_i * bias_grad_i);
-                    double bias_corrected_first_moment = next_first_moment.layers[layer_index].biases[i] / bias1_correction;
-                    double bias_corrected_second_moment = next_second_moment.layers[layer_index].biases[i] / bias2_correction;
-                    const double adam_update = learning_rate * bias_corrected_first_moment / (std::sqrt(bias_corrected_second_moment) + epsilon);
-                    candidate_layer.biases[i] -= adam_update;
-                    if (decay_biases) {
-                        candidate_layer.biases[i] -=
-                            learning_rate * weight_decay * candidate_layer.biases[i];
-                    }
-                }
-            }
-            validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
-            if (!std::isfinite(new_loss)) {
-                throw std::runtime_error("AdamW produced a non-finite loss.");
-            }
-            validate_gradients_like(context.network, next_first_moment);
-            validate_gradients_like(context.network, next_second_moment);
-            context.network = std::move(candidate);
-            first_moment = next_first_moment;
-            second_moment = next_second_moment;
-            update_index++;
-            TrainingStepResult result{};
-            result.updated = true;
-            result.previous_loss = context.current_loss;
-            result.new_loss = new_loss;
-            result.gradient_norm =
-                gradient_l2_norm(context.current_gradient);
-            result.effective_step_size = learning_rate;
-
-            return result;
-        }
-    };
-
-    // Cautious AdamW
-    class CAdamWOptimizer final : public Optimizer
-    {
-    public:
-        explicit CAdamWOptimizer(CAdamWOptions options) :
-            beta1(options.beta1),
-            beta2(options.beta2),
-            epsilon(options.epsilon),
-            weight_decay(options.weight_decay),
-            decay_biases(options.decay_biases),
-            cautious_epsilon(options.cautious_epsilon),
-            schedule(std::move(options.learning_rate_schedule)) {
-            if (!schedule)
-                throw std::invalid_argument("CAdamW learning-rate schedule cannot be empty.");
-            if (!std::isfinite(beta1) ||
-                beta1 <= 0.0 ||
-                beta1 >= 1.0) {
-                throw std::invalid_argument("CAdamW beta1 must be in (0,1).");
-            }
-            if (!std::isfinite(beta2) || beta2 <= 0.0 || beta2 >= 1.0) {
-                throw std::invalid_argument("CAdamW beta2 must be in (0,1).");
-            }
-            if (!std::isfinite(epsilon) || epsilon <= 0.0) {
-                throw std::invalid_argument(
-                    "CAdamW epsilon must be positive and finite."
-                );
-            }
-            if (!std::isfinite(weight_decay) || weight_decay < 0.0) {
-                throw std::invalid_argument("CAdamW weight decay must be finite and non-negative.");
-            }
-            if (!std::isfinite(cautious_epsilon) || cautious_epsilon <= 0.0) {
-                throw std::invalid_argument("CAdamW cautious epsilon must be positive and finite.");
-            }
-        }
-        const char* name() const noexcept override {
-            return "CAdamW";
-        }
-        void reset(const MLP& network) override {
-            validate_network(network);
-            first_moment = make_zero_gradients_like(network);
-            second_moment = make_zero_gradients_like(network);
-            update_index = 0;
-        }
-        TrainingStepResult step(OptimizerContext& context) override {
-            validate_network(context.network);
-            validate_objective_config(context.objective);
-            validate_gradients_like(context.network, first_moment);
-            validate_gradients_like(context.network, second_moment);
-            validate_gradients_like(context.network, context.current_gradient);
-            if (context.batch.empty())
-                throw std::invalid_argument("Batch size must be a positive integer.");
-            if (!std::isfinite(context.current_loss))
-                throw std::invalid_argument("Current loss must be finite.");
-            return _step(context);
-        }
-    private:
-        std::size_t update_index{};
-
-        // Roughly E[g_t]
-        NetworkGradients first_moment;
-
-        // Roughly E[(g_t)^2]
-        NetworkGradients second_moment;
-
-        double beta1;
-        double beta2;
-        double epsilon;
-        double weight_decay;
-        bool decay_biases;
-        double cautious_epsilon;
-        LearningRateSchedule schedule;
-
-        TrainingStepResult _step(OptimizerContext& context) {
-            size_t t = update_index + 1;
-            double learning_rate = schedule(update_index);
-
-            if (!std::isfinite(learning_rate) || learning_rate <= 0.0)
-                throw std::invalid_argument("Invalid learning rate. Learning rate must be positive and finite.");
-
-            // remove the pull towards zero on start
-            double bias1_correction = 1 - std::pow(beta1, t);
-            double bias2_correction = 1 - std::pow(beta2, t);
-
-            const auto& grad = context.current_gradient;
-            MLP candidate = context.network;
-
-            auto next_first_moment = first_moment;
-            auto next_second_moment = second_moment;
-
-            for (std::size_t layer_index = 0; layer_index < grad.layers.size(); ++layer_index) {
-                const LayerGradients& grad_layer = grad.layers[layer_index];
-                LayerGradients& next_layer = next_first_moment.layers[layer_index];
-                LayerGradients& next_square_layer = next_second_moment.layers[layer_index];
-                const LayerGradients& old_layer = first_moment.layers[layer_index];
-                const LayerGradients& old_square_layer = second_moment.layers[layer_index];
-
-                for (std::size_t i = 0; i < grad_layer.weights.size(); ++i) {
-                    const double g = grad_layer.weights[i];
-                    next_layer.weights[i] = beta1 * old_layer.weights[i] + (1.0 - beta1) * g;
-                    next_square_layer.weights[i] = beta2 * old_square_layer.weights[i] + (1.0 - beta2) * g * g;
-                }
-                for (std::size_t i = 0; i < grad_layer.biases.size(); ++i) {
-                    const double g = grad_layer.biases[i];
-                    next_layer.biases[i] = beta1 * old_layer.biases[i] + (1.0 - beta1) * g;
-                    next_square_layer.biases[i] = beta2 * old_square_layer.biases[i] + (1.0 - beta2) * g * g;
-                }
-            }
-
-            std::size_t total_coordinates = 0;
-            std::size_t active_coordinates = 0;
-            for (std::size_t layer_index = 0; layer_index < grad.layers.size(); ++layer_index) {
-                const LayerGradients& grad_layer = grad.layers[layer_index];
-                const LayerGradients& next_layer = next_first_moment.layers[layer_index];
-                const LayerGradients& next_square_layer = next_second_moment.layers[layer_index];
-                total_coordinates += grad_layer.weights.size() + grad_layer.biases.size();
-
-                for (std::size_t i = 0; i < grad_layer.weights.size(); ++i) {
-                    const double direction =
-                        (next_layer.weights[i] / bias1_correction) /
-                        (std::sqrt(next_square_layer.weights[i] / bias2_correction) + epsilon);
-                    if (direction * grad_layer.weights[i] > 0.0) {
-                        ++active_coordinates;
-                    }
-                }
-                for (std::size_t i = 0; i < grad_layer.biases.size(); ++i) {
-                    const double direction =
-                        (next_layer.biases[i] / bias1_correction) /
-                        (std::sqrt(next_square_layer.biases[i] / bias2_correction) + epsilon);
-                    if (direction * grad_layer.biases[i] > 0.0) {
-                        ++active_coordinates;
-                    }
-                }
-            }
-
-            const double mask_scale =
-                static_cast<double>(total_coordinates) /
-                (static_cast<double>(active_coordinates) + cautious_epsilon);
-            if (!std::isfinite(mask_scale)) {
-                throw std::overflow_error("CAdamW mask scale is not finite.");
-            }
-
-            for (std::size_t layer_index = 0; layer_index < grad.layers.size(); ++layer_index) {
-                const LayerGradients& grad_layer = grad.layers[layer_index];
-                const LayerGradients& next_layer = next_first_moment.layers[layer_index];
-                const LayerGradients& next_square_layer = next_second_moment.layers[layer_index];
-                DenseLayer& candidate_layer = candidate.layers[layer_index];
-
-                for (std::size_t i = 0; i < grad_layer.weights.size(); ++i) {
-                    const double direction =
-                        (next_layer.weights[i] / bias1_correction) /
-                        (std::sqrt(next_square_layer.weights[i] / bias2_correction) + epsilon);
-                    if (direction * grad_layer.weights[i] > 0.0) {
-                        candidate_layer.weights[i] -= learning_rate * mask_scale * direction;
-                    }
-                    candidate_layer.weights[i] -=
-                        learning_rate * weight_decay * candidate_layer.weights[i];
-                }
-                for (std::size_t i = 0; i < grad_layer.biases.size(); ++i) {
-                    const double direction =
-                        (next_layer.biases[i] / bias1_correction) /
-                        (std::sqrt(next_square_layer.biases[i] / bias2_correction) + epsilon);
-                    if (direction * grad_layer.biases[i] > 0.0) {
-                        candidate_layer.biases[i] -= learning_rate * mask_scale * direction;
-                    }
-                    if (decay_biases) {
-                        candidate_layer.biases[i] -=
-                            learning_rate * weight_decay * candidate_layer.biases[i];
-                    }
-                }
-            }
-            validate_network(candidate);
-            const double new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
-            if (!std::isfinite(new_loss)) {
-                throw std::runtime_error("AdamW produced a non-finite loss.");
-            }
-            validate_gradients_like(context.network, next_first_moment);
-            validate_gradients_like(context.network, next_second_moment);
-            context.network = std::move(candidate);
-            first_moment = next_first_moment;
-            second_moment = next_second_moment;
-            update_index++;
-            TrainingStepResult result{};
-            result.updated = true;
-            result.previous_loss = context.current_loss;
-            result.new_loss = new_loss;
-            result.gradient_norm =
-                gradient_l2_norm(context.current_gradient);
-            result.effective_step_size = learning_rate;
-
-            return result;
-        }
-    };
-
+    constexpr OptimizerTraits line_search_traits(bool uses_curvature_products) {
+        return {
+            .objective_reevaluation = ObjectiveReevaluation::LineSearch,
+            .requires_curvature_products = uses_curvature_products,
+            .requires_smooth_regularizers = true,
+            .supports_cautious_masking = true,
+            .batch_modes = {true, false, false}
+        };
+    }
+
+    void validate_step_context(const OptimizerContext& context,
+                               const OptimizerTraits& traits = scheduled_traits,
+                               bool supports_proximal = true) {
+        validate_gradients_like(context.network, context.current_gradient);
+        if (context.unclipped_gradient)
+            validate_gradients_like(context.network, *context.unclipped_gradient);
+        detail::validate_optimizer_objective(context.objective, traits, supports_proximal);
+        detail::validate_execution_options(context.execution);
+        detail::require_nonempty(context.batch.size(), "Batch");
+        detail::require_finite(context.current_loss, "Current loss");
+    }
+
+    double scheduled_rate(const LearningRateSchedule& schedule, std::size_t index) {
+        const double rate = schedule(index);
+        detail::require_positive(rate, "Learning rate");
+        return rate;
+    }
+
+    double input_gradient_norm(const OptimizerContext& context) {
+        return context.unclipped_gradient ? detail::scaled_gradient_norm(context.current_gradient)
+                                         : gradient_l2_norm(context.current_gradient);
+    }
+
+    TrainingStepResult evaluate_scheduled_update(const OptimizerContext& context,
+                                                 const MLP& candidate, double rate) {
+        TrainingStepResult result{};
+        result.previous_loss = context.current_loss;
+        result.gradient_norm = input_gradient_norm(context);
+        result.effective_step_size = rate;
+        result.record_schedule_value(schedules::learning_rate, rate);
+        result.new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
+        result.updated = true;
+        return result;
+    }
 
     void add_scaled(
         NetworkGradients& destination,
         const NetworkGradients& source,
         const double scale
     ) {
-        if (!std::isfinite(scale)) {
-            throw std::invalid_argument("Gradient scale must be finite.");
-        }
-        if (destination.layers.size() != source.layers.size()) {
-            throw std::invalid_argument("Gradient layer counts must match.");
-        }
+        detail::require_finite(scale, "Gradient scale");
+        detail::require_gradient_shape(source, destination);
         for (std::size_t layer_index = 0;
              layer_index < destination.layers.size();
              ++layer_index) {
             LayerGradients& destination_layer = destination.layers[layer_index];
             const LayerGradients& source_layer = source.layers[layer_index];
-            if (destination_layer.weights.size() != source_layer.weights.size() ||
-                destination_layer.biases.size() != source_layer.biases.size()) {
-                throw std::invalid_argument("Gradient shapes must match.");
-            }
             for (std::size_t index = 0;
                  index < destination_layer.weights.size();
                  ++index) {
@@ -972,6 +171,227 @@ namespace
         return result;
     }
 
+    MLP scheduled_candidate(const MLP& network, const NetworkGradients& direction, double rate,
+                            double weight_decay = 0.0, bool decay_biases = false) {
+        MLP candidate = network;
+        const auto update = [rate](Values& parameters, const Values& directions, double decay) {
+            for (std::size_t i = 0; i < parameters.size(); ++i) {
+                double value = parameters[i] - rate * directions[i];
+                if (decay != 0.0) value -= rate * decay * value;
+                detail::require_finite<std::overflow_error>(value, "Updated parameter");
+                parameters[i] = value;
+            }
+        };
+        for (std::size_t l = 0; l < candidate.layers.size(); ++l) {
+            update(candidate.layers[l].weights, direction.layers[l].weights, weight_decay);
+            update(candidate.layers[l].biases, direction.layers[l].biases, decay_biases ? weight_decay : 0.0);
+        }
+        return candidate;
+    }
+
+    const char* sgd_name(MomentumMode mode) {
+        switch (mode) {
+        case MomentumMode::None:      return "SGD";
+        case MomentumMode::Classical: return "MomentumSGD";
+        case MomentumMode::Nesterov:  return "NesterovSGD";
+        }
+        throw std::invalid_argument("Unknown SGD momentum mode.");
+    }
+
+    void validate_momentum(double momentum, MomentumMode mode) {
+        if (!(momentum >= 0.0 && momentum < 1.0))
+            throw std::invalid_argument("Momentum must be in [0, 1).");
+        if (mode == MomentumMode::Nesterov && momentum == 0.0)
+            throw std::invalid_argument("Nesterov momentum requires a positive momentum coefficient.");
+    }
+
+    class SGDOptimizer final : public Optimizer {
+    public:
+        explicit SGDOptimizer(SGDOptions options) : options_(std::move(options)) {}
+
+        const char* name() const noexcept override { return sgd_name(options_.momentum_mode); }
+
+    private:
+        void reset_impl(const MLP& network) override {
+            if (options_.momentum_mode == MomentumMode::None) {
+                validate_network(network);
+            } else {
+                velocity_ = make_zero_gradients_like(network);
+            }
+        }
+
+        TrainingStepResult step_impl(OptimizerContext& context) override {
+            validate_step_context(context);
+            const auto index = properties().completed_steps;
+            const double rate = scheduled_rate(options_.learning_rate_schedule, index);
+            const auto& gradient = context.current_gradient;
+            NetworkGradients next_velocity;
+            NetworkGradients direction = gradient;
+            std::optional<double> used_momentum;
+            if (options_.momentum_mode != MomentumMode::None) {
+                double momentum = options_.momentum;
+                if (options_.momentum_schedule) {
+                    momentum = options_.momentum_schedule(index);
+                    validate_momentum(momentum, options_.momentum_mode);
+                }
+                used_momentum = momentum;
+                next_velocity = scaled_gradient(velocity_, momentum);
+                const double gradient_weight = index == 0 ? 1.0 : 1.0 - options_.dampening;
+                add_scaled(next_velocity, gradient, gradient_weight);
+                if (options_.momentum_mode == MomentumMode::Nesterov) {
+                    add_scaled(direction, next_velocity, momentum);
+                } else {
+                    direction = next_velocity;
+                }
+            }
+            mask_direction(direction, gradient);
+            MLP candidate = scheduled_candidate(context.network, direction, rate);
+
+            auto result = evaluate_scheduled_update(context, candidate, rate);
+            result.effective_momentum = used_momentum;
+            context.network = std::move(candidate);
+            velocity_ = std::move(next_velocity);
+            return result;
+        }
+
+        void query_schedules(ScheduleQuery& query) const noexcept override {
+            query.match(schedules::learning_rate, options_.learning_rate_schedule);
+            if (options_.momentum_mode != MomentumMode::None)
+                query.match(schedules::momentum, options_.momentum_schedule);
+        }
+
+        SGDOptions options_;
+        NetworkGradients velocity_;
+    };
+
+    // Construct a direction from each gradient coordinate and its corresponding
+    // state entries. State belongs to the pending update until acceptance.
+    template<class Transform, class... States>
+    NetworkGradients adaptive_direction(const NetworkGradients& gradient, Transform transform, States&... states) {
+        NetworkGradients direction = gradient;
+        for (std::size_t l = 0; l < gradient.layers.size(); ++l) {
+            for (auto member : {&LayerGradients::weights, &LayerGradients::biases}) {
+                auto& block = direction.layers[l].*member;
+                for (std::size_t i = 0; i < block.size(); ++i)
+                    block[i] = transform(block[i], (states.layers[l].*member)[i]...);
+            }
+        }
+        return direction;
+    }
+
+    class SquaredGradientOptimizer final : public Optimizer {
+    public:
+        explicit SquaredGradientOptimizer(AdaGradOptions options)
+            : schedule_(std::move(options.learning_rate_schedule)), epsilon_(options.epsilon) {}
+        explicit SquaredGradientOptimizer(RMSPropOptions options)
+            : schedule_(std::move(options.learning_rate_schedule)), epsilon_(options.epsilon), decay_(options.decay) {}
+
+        const char* name() const noexcept override { return decay_ ? "RMSProp" : "AdaGrad"; }
+
+    private:
+        void reset_impl(const MLP& network) override {
+            squared_gradient_ = make_zero_gradients_like(network);
+        }
+
+        TrainingStepResult step_impl(OptimizerContext& context) override {
+            validate_step_context(context);
+            detail::require_gradient_shape(squared_gradient_, context.network);
+            const double rate = scheduled_rate(schedule_, properties().completed_steps);
+            auto next = squared_gradient_;
+            auto direction = adaptive_direction(context.current_gradient, [&](double g, double& accumulator) {
+                const double square = g * g;
+                accumulator = decay_ ? *decay_ * accumulator + (1.0 - *decay_) * square : accumulator + square;
+                detail::require_finite<std::overflow_error>(accumulator, "Squared-gradient accumulator");
+                return g / (std::sqrt(accumulator) + epsilon_);
+            }, next);
+            mask_direction(direction, context.current_gradient);
+            MLP candidate = scheduled_candidate(context.network, direction, rate);
+            auto result = evaluate_scheduled_update(context, candidate, rate);
+            context.network = std::move(candidate);
+            squared_gradient_ = std::move(next);
+            return result;
+        }
+
+        void query_schedules(ScheduleQuery& query) const noexcept override {
+            query.match(schedules::learning_rate, schedule_);
+        }
+
+        LearningRateSchedule schedule_;
+        double epsilon_;
+        std::optional<double> decay_;
+        NetworkGradients squared_gradient_;
+    };
+
+    class AdamOptimizer final : public Optimizer {
+    public:
+        explicit AdamOptimizer(AdamOptions options)
+            : options_(std::move(options)), name_("Adam") {}
+        explicit AdamOptimizer(AdamWOptions options)
+            : AdamOptimizer(std::move(options), "AdamW") {}
+        explicit AdamOptimizer(CAdamWOptions options)
+            : AdamOptimizer(std::move(options), "CAdamW") {}
+
+        const char* name() const noexcept override { return name_; }
+
+    private:
+        void reset_impl(const MLP& network) override {
+            auto first = make_zero_gradients_like(network);
+            auto second = first;
+            first_moment_ = std::move(first);
+            second_moment_ = std::move(second);
+        }
+
+        TrainingStepResult step_impl(OptimizerContext& context) override {
+            validate_step_context(context);
+            detail::require_gradient_shape(first_moment_, context.network);
+            const auto index = properties().completed_steps;
+            const double rate = scheduled_rate(options_.learning_rate_schedule, index);
+            auto decay = weight_decay_;
+            if (weight_decay_schedule_) {
+                decay = weight_decay_schedule_(index);
+                detail::require_nonnegative(*decay, "Weight decay");
+            }
+            const double correction1 = 1.0 - std::pow(options_.beta1, index + 1);
+            const double correction2 = 1.0 - std::pow(options_.beta2, index + 1);
+            auto next_first = first_moment_;
+            auto next_second = second_moment_;
+            auto direction = adaptive_direction(context.current_gradient, [&](double g, double& first, double& second) {
+                first = options_.beta1 * first + (1.0 - options_.beta1) * g;
+                second = options_.beta2 * second + (1.0 - options_.beta2) * (g * g);
+                detail::require_finite(first, "First moment");
+                detail::require_finite(second, "Second moment");
+                return (first / correction1) / (std::sqrt(second / correction2) + options_.epsilon);
+            }, next_first, next_second);
+            mask_direction(direction, context.current_gradient);
+            MLP candidate = scheduled_candidate(context.network, direction, rate, decay.value_or(0.0), decay_biases_);
+            auto result = evaluate_scheduled_update(context, candidate, rate);
+            result.effective_weight_decay = decay;
+            context.network = std::move(candidate);
+            first_moment_ = std::move(next_first);
+            second_moment_ = std::move(next_second);
+            return result;
+        }
+
+        template<class Options>
+        AdamOptimizer(Options options, const char* name)
+            : options_{std::move(options.learning_rate_schedule), options.beta1, options.beta2, options.epsilon},
+              name_(name), weight_decay_(options.weight_decay), decay_biases_(options.decay_biases),
+              weight_decay_schedule_(std::move(options.weight_decay_schedule)) {}
+
+        void query_schedules(ScheduleQuery& query) const noexcept override {
+            query.match(schedules::learning_rate, options_.learning_rate_schedule);
+            query.match(schedules::weight_decay, weight_decay_schedule_);
+        }
+
+        AdamOptions options_;
+        const char* name_;
+        std::optional<double> weight_decay_{};
+        bool decay_biases_{};
+        Schedule<double> weight_decay_schedule_{};
+        NetworkGradients first_moment_;
+        NetworkGradients second_moment_;
+    };
+
     NetworkGradients gradient_difference(
         const NetworkGradients& left,
         const NetworkGradients& right
@@ -981,106 +401,26 @@ namespace
         return result;
     }
 
-    void validate_smooth_objective(const ObjectiveConfig& objective) {
-        validate_objective_config(objective);
-        for (const RegularizationTerm& term : objective.regularizers) {
-            if (!term.smooth || term.proximal) {
-                throw std::invalid_argument(
-                    "Curvature optimizers require smooth, non-proximal regularizers."
-                );
-            }
-        }
-    }
-
-    void validate_newton_cg_objective(const ObjectiveConfig& objective) {
-        validate_smooth_objective(objective);
-        if (!objective.data_objective.sample_loss_hessian_vector_product) {
-            throw std::invalid_argument(
-                "Newton-CG requires an objective loss HVP callback."
-            );
-        }
-        for (const RegularizationTerm& term : objective.regularizers) {
-            if (!term.add_hessian_vector_product) {
-                throw std::invalid_argument(
-                    "Newton-CG requires every regularizer to provide an HVP callback."
-                );
-            }
-        }
-    }
-
-    void validate_curvature_step_context(const OptimizerContext& context, const char* optimizer_name) {
-        validate_network(context.network);
-        validate_gradients_like(context.network, context.current_gradient);
-        if (context.batch.empty()) {
-            throw std::invalid_argument(
-                std::string(optimizer_name) + " batch cannot be empty."
-            );
-        }
-        if (!std::isfinite(context.current_loss)) {
-            throw std::invalid_argument("Current loss must be finite.");
-        }
-    }
-
     class NewtonCGOptimizer final : public Optimizer {
     public:
-        explicit NewtonCGOptimizer(NewtonCGOptions options) {
-            if (!std::isfinite(options.damping) || options.damping <= 0.0) {
-                throw std::invalid_argument("Newton-CG damping must be positive and finite.");
-            }
-            if (options.maximum_cg_iterations == 0) {
-                throw std::invalid_argument("Newton-CG maximum_cg_iterations must be positive.");
-            }
-            if (!std::isfinite(options.absolute_residual_tolerance) ||
-                options.absolute_residual_tolerance < 0.0) {
-                throw std::invalid_argument(
-                    "Newton-CG absolute_residual_tolerance must be finite and non-negative."
-                );
-            }
-            if (!std::isfinite(options.relative_residual_tolerance) ||
-                options.relative_residual_tolerance < 0.0) {
-                throw std::invalid_argument(
-                    "Newton-CG relative_residual_tolerance must be finite and non-negative."
-                );
-            }
-            if (!std::isfinite(options.negative_curvature_tolerance) ||
-                options.negative_curvature_tolerance < 0.0) {
-                throw std::invalid_argument(
-                    "Newton-CG negative_curvature_tolerance must be finite and non-negative."
-                );
-            }
-            validate_wolfe_parameters(options.line_search);
-
-            options_.damping = options.damping;
-            options_.maximum_cg_iterations = options.maximum_cg_iterations;
-            options_.absolute_residual_tolerance = options.absolute_residual_tolerance;
-            options_.relative_residual_tolerance = options.relative_residual_tolerance;
-            options_.negative_curvature_tolerance = options.negative_curvature_tolerance;
-            options_.line_search = options.line_search;
-        }
+        explicit NewtonCGOptimizer(NewtonCGOptions options) : options_(std::move(options)) {}
 
         const char* name() const noexcept override {
             return "NewtonCG";
         }
 
-        void reset(const MLP& network) override {
+    private:
+        void reset_impl(const MLP& network) override {
             validate_network(network);
         }
 
-        TrainingStepResult step(OptimizerContext& context) override {
-            validate_curvature_step_context(context, name());
-            validate_newton_cg_objective(context.objective);
+        TrainingStepResult step_impl(OptimizerContext& context) override {
+            validate_step_context(context, line_search_traits(true), false);
 
-            return _step(context);
-        }
-
-    private:
-        NewtonCGOptions options_;
-
-        TrainingStepResult _step(OptimizerContext& context) {
             TrainingStepResult result{};
             result.previous_loss = context.current_loss;
             result.new_loss = context.current_loss;
-            result.gradient_norm = gradient_l2_norm(context.current_gradient);
+            result.gradient_norm = input_gradient_norm(context);
             if (result.gradient_norm == 0.0) {
                 return result;
             }
@@ -1130,15 +470,19 @@ namespace
                 residual_square = next_residual_square;
             }
 
-            if (!is_downhill_direction(context.current_gradient, solution)) {
+            const auto& derivative = context.objective_gradient();
+            mask_direction(solution, context.current_gradient, DirectionConvention::Add);
+            if (!is_downhill_direction(derivative, solution)) {
                 solution = make_negative_gradient_direction(context.current_gradient);
+                mask_direction(solution, context.current_gradient, DirectionConvention::Add);
+                if (!is_downhill_direction(derivative, solution)) return result;
             }
 
             result.line_search = backtracking_wolfe_stepsize(
                 context.network,
                 context.batch,
                 context.current_loss,
-                context.current_gradient,
+                derivative,
                 solution,
                 options_.line_search,
                 context.objective,
@@ -1154,58 +498,41 @@ namespace
             result.effective_step_size = result.line_search.step_size;
             return result;
         }
+
+        NewtonCGOptions options_;
     };
 
     class LBFGSOptimizer final : public Optimizer
     {
     public:
-        explicit LBFGSOptimizer(LBFGSOptions options) {
-            if (options.history_size == 0) {
-                throw std::invalid_argument("L-BFGS history_size must be positive.");
-            }
-            if (!std::isfinite(options.curvature_tolerance) ||
-                options.curvature_tolerance <= 0.0) {
-                throw std::invalid_argument(
-                    "L-BFGS curvature_tolerance must be positive and finite."
-                );
-            }
-            switch (options.line_search_policy) {
-            case LBFGSLineSearchPolicy::StrongWolfeRequired:
-            case LBFGSLineSearchPolicy::ArmijoFallbackWithoutHistory:
-                break;
-            default:
-                throw std::invalid_argument("L-BFGS line-search policy is invalid.");
-            }
-            validate_wolfe_parameters(options.line_search);
-
-            options_.history_size = options.history_size;
-            options_.curvature_tolerance = options.curvature_tolerance;
-            options_.line_search = options.line_search;
-            options_.line_search_policy = options.line_search_policy;
-        }
+        explicit LBFGSOptimizer(LBFGSOptions options) : options_(std::move(options)) {}
 
         const char* name() const noexcept override
         {
             return "LBFGS";
         }
 
-        void reset(const MLP& network) override
+    private:
+        void reset_impl(const MLP& network) override
         {
             validate_network(network);
+            clear_history();
+        }
+
+        void clear_history() {
             steps_.clear();
             gradient_changes_.clear();
             inverse_curvatures_.clear();
         }
 
-        TrainingStepResult step(OptimizerContext& context) override
+        TrainingStepResult step_impl(OptimizerContext& context) override
         {
-            validate_curvature_step_context(context, name());
-            validate_smooth_objective(context.objective);
+            validate_step_context(context, line_search_traits(false), false);
 
             TrainingStepResult result{};
             result.previous_loss = context.current_loss;
             result.new_loss = context.current_loss;
-            result.gradient_norm = gradient_l2_norm(context.current_gradient);
+            result.gradient_norm = input_gradient_norm(context);
             if (result.gradient_norm == 0.0) {
                 return result;
             }
@@ -1213,16 +540,20 @@ namespace
             NetworkGradients direction = make_lbfgs_direction(
                 context.current_gradient
             );
-            if (!is_downhill_direction(context.current_gradient, direction)) {
-                reset(context.network);
+            const auto& derivative = context.objective_gradient();
+            mask_direction(direction, context.current_gradient, DirectionConvention::Add);
+            const bool restart = !is_downhill_direction(derivative, direction);
+            if (restart) {
                 direction = make_negative_gradient_direction(context.current_gradient);
+                mask_direction(direction, context.current_gradient, DirectionConvention::Add);
+                if (!is_downhill_direction(derivative, direction)) return result;
             }
 
             result.line_search = backtracking_wolfe_stepsize(
                 context.network,
                 context.batch,
                 context.current_loss,
-                context.current_gradient,
+                derivative,
                 direction,
                 options_.line_search,
                 context.objective,
@@ -1240,13 +571,14 @@ namespace
                 return result;
             }
 
+            if (restart) clear_history();
             if (strong_wolfe) {
                 const NetworkGradients step = scaled_gradient(
                     direction, result.line_search.step_size
                 );
                 const NetworkGradients gradient_change = gradient_difference(
                     result.line_search.selected_gradient,
-                    context.current_gradient
+                    derivative
                 );
                 append_curvature_pair(step, gradient_change);
             }
@@ -1258,7 +590,6 @@ namespace
             return result;
         }
 
-    private:
         NetworkGradients make_lbfgs_direction(
             const NetworkGradients& gradient
         ) const
@@ -1328,262 +659,119 @@ namespace
         std::vector<double> inverse_curvatures_;
     };
 
-    std::unique_ptr<Optimizer> make_sgd_instance(
-        LearningRateSchedule schedule
-    )
-    {
-        return std::make_unique<SGDOptimizer>(
-            std::move(schedule)
-        );
+    void require_schedule(const LearningRateSchedule& schedule) {
+        if (!schedule) {
+            throw std::invalid_argument("Learning-rate schedule must not be empty.");
+        }
     }
 
-    std::unique_ptr<Optimizer> make_momentum_sgd_instance(
-        LearningRateSchedule schedule,
-        double momentum_coefficient
-    )
-    {
-        return std::make_unique<MomentumSGDOptimizer>(
-            std::move(schedule),
-            momentum_coefficient
-        );
+    template<class Options>
+    void validate_adam_options(const Options& options) {
+        require_schedule(options.learning_rate_schedule);
+        detail::require_open_unit_interval(options.beta1, "Beta1");
+        detail::require_open_unit_interval(options.beta2, "Beta2");
+        detail::require_positive(options.epsilon, "Epsilon");
     }
 
-    std::unique_ptr<Optimizer> make_adagrad_instance(AdaGradOptions options) {
-        return std::make_unique<AdaGradOptimizer>(
-            std::move(options)
-        );
+    template<class Implementation, class Options>
+    OptimizerSpec make_builtin(const char* name, Options options,
+                               OptimizerRequirement requirement, bool supports_proximal,
+                               OptimizerTraits traits) {
+        ConfiguredOptimizerFactory<Options> factory{
+            std::move(options),
+            [](const Options& configured) { return std::make_unique<Implementation>(configured); }
+        };
+        return make_custom_optimizer(name, requirement, std::move(factory), supports_proximal, traits);
     }
 
-    std::unique_ptr<Optimizer> make_rmsprop_instance(RMSPropOptions options) {
-        return std::make_unique<RMSPropOptimizer>(std::move(options));
-    }
-    std::unique_ptr<Optimizer> make_adam_instance(AdamOptions options) {
-        return std::make_unique<AdamOptimizer>(std::move(options));
-    }
-    std::unique_ptr<Optimizer> make_adamw_instance(AdamWOptions options) {
-        return std::make_unique<AdamWOptimizer>(std::move(options));
-    }
-    std::unique_ptr<Optimizer> make_cadamw_instance(CAdamWOptions options) {
-        return std::make_unique<CAdamWOptimizer>(std::move(options));
-    }
-    std::unique_ptr<Optimizer> make_newton_cg_instance(NewtonCGOptions options) {
-        return std::make_unique<NewtonCGOptimizer>(std::move(options));
-    }
-    std::unique_ptr<Optimizer> make_lbfgs_instance(LBFGSOptions options) {
-        return std::make_unique<LBFGSOptimizer>(std::move(options));
+    template<class Options>
+    OptimizerSpec adamw_spec(const char* name, Options options) {
+        validate_adam_options(options);
+        if (!options.weight_decay_schedule) detail::require_nonnegative(options.weight_decay, "Weight decay");
+        auto traits = scheduled_traits;
+        traits.supports_decoupled_weight_decay = true;
+        traits.supports_weight_decay_schedule = true;
+        return make_builtin<AdamOptimizer>(name, std::move(options),
+            OptimizerRequirement::MiniBatchCompatible, true, traits);
     }
 }
 
-OptimizerSpec make_sgd(SGDOptions options)
-{
-    if (!options.learning_rate_schedule) {
-        throw std::invalid_argument(
-            "SGD learning-rate schedule cannot be empty."
-        );
+OptimizerSpec make_sgd(SGDOptions options) {
+    const char* name = sgd_name(options.momentum_mode);
+    require_schedule(options.learning_rate_schedule);
+    if (!options.momentum_schedule) validate_momentum(options.momentum, options.momentum_mode);
+    detail::require_closed_unit_interval(options.dampening, "Dampening");
+    if (options.momentum_mode != MomentumMode::Classical && options.dampening != 0.0) {
+        throw std::invalid_argument("Nonzero dampening requires classical momentum.");
     }
-
-    const LearningRateSchedule schedule =
-        options.learning_rate_schedule;
-
-    return make_custom_optimizer(
-        "SGD",
-        OptimizerRequirement::MiniBatchCompatible,
-        [schedule] {
-            return make_sgd_instance(schedule);
-        },
-        true
-    );
+    auto traits = scheduled_traits;
+    traits.supports_classical_momentum = true;
+    traits.supports_nesterov_momentum = true;
+    traits.supports_dampening = true;
+    traits.supports_momentum_schedule = true;
+    return make_builtin<SGDOptimizer>(name, std::move(options),
+        OptimizerRequirement::MiniBatchCompatible, true, traits);
 }
 
 OptimizerSpec make_momentum_sgd(MomentumSGDOptions options) {
-    if (!options.learning_rate_schedule) {
-        throw std::invalid_argument(
-            "Momentum SGD learning-rate schedule cannot be empty."
-        );
-    }
-
-    const LearningRateSchedule schedule =
-        options.learning_rate_schedule;
-    const double momentum =
-        options.momentum;
-
-    return make_custom_optimizer(
-        "MomentumSGD",
-        OptimizerRequirement::MiniBatchCompatible,
-        [schedule, momentum] {
-            return make_momentum_sgd_instance(schedule, momentum);
-        },
-        true
-    );
+    return make_sgd({std::move(options.learning_rate_schedule), MomentumMode::Classical,
+                     options.momentum, 0.0, std::move(options.momentum_schedule)});
 }
 
 OptimizerSpec make_adagrad(AdaGradOptions options) {
-    if (!options.learning_rate_schedule) {
-        throw std::invalid_argument(
-            "Adagrad learning-rate schedule cannot be empty."
-        );
-    }
-    if (!options.epsilon) {
-        throw std::invalid_argument(
-            "Adagrad epsilon must be defined."
-        );
-    }
-    if (!std::isfinite(options.epsilon) || options.epsilon < 0.0) {
-        throw std::invalid_argument(
-            "epsilon must be finite and positive."
-        );
-    }
-    const LearningRateSchedule schedule = options.learning_rate_schedule;
-    const double epsilon = options.epsilon;
-    return make_custom_optimizer("AdaGrad", OptimizerRequirement::MiniBatchCompatible, [schedule, epsilon]() {return make_adagrad_instance(AdaGradOptions{ schedule, epsilon }); }, true);
+    require_schedule(options.learning_rate_schedule);
+    detail::require_positive(options.epsilon, "Epsilon");
+    return make_builtin<SquaredGradientOptimizer>("AdaGrad", std::move(options),
+        OptimizerRequirement::MiniBatchCompatible, true, scheduled_traits);
 }
 
 OptimizerSpec make_rmsprop(RMSPropOptions options) {
-    if (!options.learning_rate_schedule) {
-        throw std::invalid_argument(
-            "RMSProp learning-rate schedule cannot be empty."
-        );
-    }
-    if (!options.epsilon) {
-        throw std::invalid_argument(
-            "RMPSProp epsilon must be defined."
-        );
-    }
-    if (!std::isfinite(options.epsilon) || options.epsilon < 0.0) {
-        throw std::invalid_argument(
-            "epsilon must be finite and positive."
-        );
-    }
-    if (!std::isfinite(options.decay) || options.decay <= 0 || options.decay >= 1) {
-        throw std::invalid_argument("Decay must be in the range (0, 1).");
-    }
-    const LearningRateSchedule schedule = options.learning_rate_schedule;
-    const double epsilon = options.epsilon;
-    const double decay = options.decay;
-    return make_custom_optimizer("RMSProp", OptimizerRequirement::MiniBatchCompatible, [schedule, epsilon, decay]() {return make_rmsprop_instance(RMSPropOptions{ schedule, decay, epsilon }); }, true);
+    require_schedule(options.learning_rate_schedule);
+    detail::require_positive(options.epsilon, "Epsilon");
+    detail::require_open_unit_interval(options.decay, "Decay");
+    return make_builtin<SquaredGradientOptimizer>("RMSProp", std::move(options),
+        OptimizerRequirement::MiniBatchCompatible, true, scheduled_traits);
 }
 
 OptimizerSpec make_adam(AdamOptions options) {
-    if (!options.learning_rate_schedule)
-        throw std::invalid_argument("Adam's learning-rate schedule cannot be empty");
-    if (!std::isfinite(options.beta1) || options.beta1 <= 0.0 || options.beta1 >= 1.0)
-        throw std::invalid_argument("Adam's Beta 1 must be in the range (0,1).");
-    if (!std::isfinite(options.beta2) || options.beta2 <= 0.0 || options.beta2 >= 1.0)
-        throw std::invalid_argument("Adam's Beta 2 must be in the range (0,1).");
-    if (!std::isfinite(options.epsilon))
-        throw std::invalid_argument("Adam's epsilon must be finite.");
-    if (options.epsilon <= 0.0)
-        throw std::invalid_argument("Adam's epsilon must be greater than 0.");
-    const LearningRateSchedule schedule = options.learning_rate_schedule;
-    double epsilon = options.epsilon;
-    double beta2 = options.beta2;
-    double beta1 = options.beta1;
-    return make_custom_optimizer("Adam", OptimizerRequirement::MiniBatchCompatible,
-        [schedule, epsilon, beta2, beta1]() {return make_adam_instance(AdamOptions{ schedule, beta1, beta2, epsilon }); },
-        true
-    );
+    validate_adam_options(options);
+    return make_builtin<AdamOptimizer>("Adam", std::move(options),
+        OptimizerRequirement::MiniBatchCompatible, true, scheduled_traits);
 }
 
 OptimizerSpec make_adamw(AdamWOptions options) {
-    if (!options.learning_rate_schedule)
-        throw std::invalid_argument("AdamW's learning-rate schedule cannot be empty");
-    if (!std::isfinite(options.beta1) || options.beta1 <= 0.0 || options.beta1 >= 1.0)
-        throw std::invalid_argument("AdamW's Beta 1 must be in the range (0,1).");
-    if (!std::isfinite(options.beta2) || options.beta2 <= 0.0 || options.beta2 >= 1.0)
-        throw std::invalid_argument("AdamW's Beta 2 must be in the range (0,1).");
-    if (!std::isfinite(options.epsilon))
-        throw std::invalid_argument("AdamW's epsilon must be finite.");
-    if (options.epsilon <= 0.0)
-        throw std::invalid_argument("AdamW's epsilon must be greater than 0.");
-    if (!std::isfinite(options.weight_decay) || options.weight_decay < 0.0)
-        throw std::invalid_argument("AdamW's weight decay must be finite and non-negative.");
-    const AdamWOptions configured = options;
-    return make_custom_optimizer("AdamW", OptimizerRequirement::MiniBatchCompatible,
-        [configured]() { return make_adamw_instance(configured); }, true);
+    return adamw_spec("AdamW", std::move(options));
 }
 
 OptimizerSpec make_cadamw(CAdamWOptions options) {
-    if (!options.learning_rate_schedule)
-        throw std::invalid_argument("CAdamW's learning-rate schedule cannot be empty.");
-    if (!std::isfinite(options.beta1) || options.beta1 <= 0.0 || options.beta1 >= 1.0)
-        throw std::invalid_argument("CAdamW's beta1 must be in the range (0,1).");
-    if (!std::isfinite(options.beta2) || options.beta2 <= 0.0 || options.beta2 >= 1.0)
-        throw std::invalid_argument("CAdamW's beta2 must be in the range (0,1).");
-    if (!std::isfinite(options.epsilon) || options.epsilon <= 0.0)
-        throw std::invalid_argument("CAdamW's epsilon must be positive and finite.");
-    if (!std::isfinite(options.weight_decay) || options.weight_decay < 0.0)
-        throw std::invalid_argument("CAdamW's weight decay must be finite and non-negative.");
-    if (!std::isfinite(options.cautious_epsilon) || options.cautious_epsilon <= 0.0)
-        throw std::invalid_argument("CAdamW's cautious epsilon must be positive and finite.");
-    const CAdamWOptions configured = options;
-    return make_custom_optimizer(
-        "CAdamW",
-        OptimizerRequirement::MiniBatchCompatible,
-        [configured]() { return make_cadamw_instance(configured); },
-        true
-    );
+    const double epsilon = options.cautious_epsilon;
+    return with_cautious(adamw_spec("CAdamW", std::move(options)), epsilon);
 }
 
 OptimizerSpec make_newton_cg(NewtonCGOptions options) {
-    if (!std::isfinite(options.damping) || options.damping <= 0.0) {
-        throw std::invalid_argument("Newton-CG damping must be positive and finite.");
-    }
-    if (options.maximum_cg_iterations == 0) {
-        throw std::invalid_argument("Newton-CG maximum_cg_iterations must be positive.");
-    }
-    if (!std::isfinite(options.absolute_residual_tolerance) ||
-        options.absolute_residual_tolerance < 0.0) {
-        throw std::invalid_argument(
-            "Newton-CG absolute_residual_tolerance must be finite and non-negative."
-        );
-    }
-    if (!std::isfinite(options.relative_residual_tolerance) ||
-        options.relative_residual_tolerance < 0.0) {
-        throw std::invalid_argument(
-            "Newton-CG relative_residual_tolerance must be finite and non-negative."
-        );
-    }
-    if (!std::isfinite(options.negative_curvature_tolerance) ||
-        options.negative_curvature_tolerance < 0.0) {
-        throw std::invalid_argument(
-            "Newton-CG negative_curvature_tolerance must be finite and non-negative."
-        );
-    }
+    detail::require_positive(options.damping, "Newton-CG damping");
+    detail::require_positive_count(options.maximum_cg_iterations, "Maximum CG iterations");
+    detail::require_nonnegative(options.absolute_residual_tolerance, "Absolute residual tolerance");
+    detail::require_nonnegative(options.relative_residual_tolerance, "Relative residual tolerance");
+    detail::require_nonnegative(options.negative_curvature_tolerance, "Negative curvature tolerance");
     validate_wolfe_parameters(options.line_search);
-    const NewtonCGOptions configured = options;
-    return make_custom_optimizer(
-        "NewtonCG",
-        OptimizerRequirement::DeterministicFullBatch,
-        [configured]() { return make_newton_cg_instance(configured); },
-        false
-    );
+    return make_builtin<NewtonCGOptimizer>("NewtonCG", std::move(options),
+        OptimizerRequirement::DeterministicFullBatch, false, line_search_traits(true));
 }
 
 OptimizerSpec make_lbfgs(LBFGSOptions options) {
-    if (options.history_size == 0) {
-        throw std::invalid_argument("L-BFGS history_size must be positive.");
-    }
-    if (!std::isfinite(options.curvature_tolerance) ||
-        options.curvature_tolerance <= 0.0) {
-        throw std::invalid_argument(
-            "L-BFGS curvature_tolerance must be positive and finite."
-        );
-    }
+    detail::require_positive_count(options.history_size, "L-BFGS history size");
+    detail::require_positive(options.curvature_tolerance, "L-BFGS curvature tolerance");
     switch (options.line_search_policy) {
     case LBFGSLineSearchPolicy::StrongWolfeRequired:
     case LBFGSLineSearchPolicy::ArmijoFallbackWithoutHistory:
         break;
     default:
-        throw std::invalid_argument("L-BFGS line-search policy is invalid.");
+        throw std::invalid_argument("Unknown L-BFGS line-search policy.");
     }
     validate_wolfe_parameters(options.line_search);
-    const LBFGSOptions configured = options;
-    return make_custom_optimizer(
-        "LBFGS",
-        OptimizerRequirement::DeterministicFullBatch,
-        [configured]() { return make_lbfgs_instance(configured); },
-        false
-    );
+    return make_builtin<LBFGSOptimizer>("LBFGS", std::move(options),
+        OptimizerRequirement::DeterministicFullBatch, false, line_search_traits(false));
 }
 #pragma endregion
 
@@ -1639,14 +827,16 @@ OptimizerSpec make_custom_optimizer(
     std::string name,
     const OptimizerRequirement requirement,
     OptimizerFactory factory,
-    const bool supports_proximal
+    const bool supports_proximal,
+    OptimizerTraits traits
 )
 {
     OptimizerSpec spec{
         std::move(name),
         requirement,
         std::move(factory),
-        supports_proximal
+        supports_proximal,
+        traits
     };
 
     validate_optimizer_spec(spec);
@@ -1675,6 +865,14 @@ void validate_optimizer_spec(const OptimizerSpec& optimizer)
             "Optimizer factory cannot be empty."
         );
     }
+    switch (optimizer.traits.objective_reevaluation) {
+    case ObjectiveReevaluation::None:
+    case ObjectiveReevaluation::PostUpdateLoss:
+    case ObjectiveReevaluation::LineSearch:
+        break;
+    default:
+        throw std::invalid_argument("Unknown objective reevaluation policy.");
+    }
 }
 
 #pragma endregion
@@ -1683,8 +881,8 @@ void validate_optimizer_spec(const OptimizerSpec& optimizer)
 
 void validate_training_config(const TrainingConfig& config)
 {
-    if (config.execution.max_workers == 0)
-        throw std::invalid_argument("Worker budget must be greater than zero.");
+    detail::validate_execution_options(config.execution);
+    detail::validate_clipping(config.gradient_clipping);
     switch (config.batch_mode) {
     case BatchMode::FullBatch:
         if (config.batch_size != 0) {
@@ -1737,24 +935,12 @@ void validate_training_config(const TrainingConfig& config)
         );
     }
 
-    const auto validate_tolerance = [](
-        const std::optional<double>& tolerance,
-        const char* name
-    ) {
-        if (tolerance.has_value() &&
-            (!std::isfinite(*tolerance) || *tolerance < 0.0)) {
-            throw std::invalid_argument(
-                std::string(name) +
-                " must be non-negative and finite."
-            );
-        }
-    };
-
-    validate_tolerance(config.gradient_tolerance, "Gradient tolerance");
-    validate_tolerance(
-        config.parameter_change_tolerance,
-        "Parameter-change tolerance"
-    );
+    if (config.gradient_tolerance) {
+        detail::require_nonnegative(*config.gradient_tolerance, "Gradient tolerance");
+    }
+    if (config.parameter_change_tolerance) {
+        detail::require_nonnegative(*config.parameter_change_tolerance, "Parameter-change tolerance");
+    }
 }
 
 std::ostream& operator<<(std::ostream& output, const TrainingReport& report)

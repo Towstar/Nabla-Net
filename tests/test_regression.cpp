@@ -18,28 +18,16 @@
 #include "../src/detail/train.hpp"
 #include "../src/detail/wolfe_analysis.hpp"
 
+#include "require_near.hpp"
+
 using namespace nablanet;
+using test_support::require_near;
 
 namespace {
 void require(const bool condition, const std::string_view message)
 {
     if (!condition) {
         throw std::runtime_error(std::string(message));
-    }
-}
-
-void require_near(
-    const double actual,
-    const double expected,
-    const double tolerance,
-    const std::string_view message
-)
-{
-    if (std::abs(actual - expected) > tolerance) {
-        std::ostringstream details;
-        details << message << " (actual=" << actual
-                << ", expected=" << expected << ")";
-        throw std::runtime_error(details.str());
     }
 }
 
