@@ -340,6 +340,9 @@ struct LineSearchResult {
     MLP selected_network;
     NetworkGradients selected_gradient;
     std::vector<LineSearchTrial> history;
+    // Available for general problems and MLP optimizer steps alike.
+    Values selected_point{};
+    Values selected_derivative{};
 };
 
 /// <summary>

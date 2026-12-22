@@ -30,6 +30,12 @@ int main()
     auto parameters = nablanet::parameters_of(network);
     if (parameters["layers.0.weights"](0, 0) != 3.0 ||
         parameters.flatten() != nablanet::Values{3.0, 4.0}) return 1;
+    nablanet::Values point{2.0};
+    auto problem = nablanet::make_problem(point, {
+        [](const auto& x) { return x[0]*x[0]; },
+        [](const auto& x) { return nablanet::Values{2*x[0]}; }
+    });
+    if (nablanet::minimize(problem, nablanet::make_lbfgs(), {.max_iterations = 1}).final_loss != 0) return 1;
     const auto l2 = nablanet::make_lp_norm(2.0);
     const auto sgd = nablanet::make_sgd();
     const auto* options = sgd.configuration<nablanet::SGDOptions>();

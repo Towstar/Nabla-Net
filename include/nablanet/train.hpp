@@ -37,4 +37,28 @@ TrainingReport train(
     const ObjectiveConfig& objective
 );
 
+
+TrainingReport train(TrainingProblem& problem, const OptimizerSpec& optimizer,
+                     const TrainingConfig& config = {});
+TrainingReport train(TrainingProblem& problem, Optimizer& optimizer,
+                     const TrainingConfig& config = {});
+
+struct OptimizationConfig {
+    std::size_t max_iterations{1000};
+    std::optional<double> gradient_tolerance{};
+    std::optional<double> parameter_change_tolerance{};
+    bool record_history{true};
+    ClipLimits gradient_clipping{};
+    TrainingObserver* observer{};
+};
+
+TrainingReport minimize(OptimizationProblem& problem, const OptimizerSpec& optimizer,
+                        const OptimizationConfig& config = {});
+TrainingReport minimize(OptimizationProblem& problem, Optimizer& optimizer,
+                        const OptimizationConfig& config = {});
+TrainingReport minimize(Values& point, DifferentiableObjective objective,
+                        const OptimizerSpec& optimizer, const OptimizationConfig& config = {});
+TrainingReport minimize(Values& point, DifferentiableObjective objective,
+                        Optimizer& optimizer, const OptimizationConfig& config = {});
+
 } // namespace nablanet

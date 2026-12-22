@@ -1,4 +1,5 @@
 #include "detail/train.hpp"
+#include "detail/problem.hpp"
 
 #include "detail/gradient_transforms.hpp"
 #include "detail/objective_functions.hpp"
@@ -13,95 +14,124 @@
 namespace nablanet {
 
 namespace {
-bool has_proximal_regularizer(const ObjectiveConfig& objective)
-{
-    return std::any_of(
-        objective.regularizers.begin(),
-        objective.regularizers.end(),
-        [](const RegularizationTerm& term) { return term.proximal; }
-    );
+void validate_batch_mode(const TrainingConfig& config, const OptimizerTraits& traits,
+                         OptimizerRequirement requirement) {
+    if (requirement == OptimizerRequirement::DeterministicFullBatch &&
+        (config.batch_mode != BatchMode::FullBatch || config.shuffle))
+        throw std::invalid_argument("This optimizer requires deterministic full batch training.");
+    const auto& modes = traits.batch_modes;
+    if ((config.batch_mode == BatchMode::FullBatch && !modes.full_batch) ||
+        (config.batch_mode == BatchMode::MiniBatch && !modes.mini_batch) ||
+        (config.batch_mode == BatchMode::Stochastic && !modes.stochastic))
+        throw std::invalid_argument("The selected optimizer does not support this batch mode.");
 }
 
-TrainingStopReason run_training(
-    MLP& network,
-    const Dataset& dataset,
-    Optimizer& optimizer,
-    const TrainingConfig& config,
-    const ObjectiveConfig& objective,
-    TrainingReport& report
-) {
-    const bool clipping = config.gradient_clipping.enabled();
-    const bool proximal = has_proximal_regularizer(objective);
-    std::mt19937 random_engine(config.shuffle_seed);
-    const std::size_t batch_size = get_effective_batch_size(config, dataset.size());
+// Keep the original override contract at the MLP boundary. A legacy optimizer
+// may replace every vector in the candidate. Scatter only its accepted values.
+TrainingStepResult legacy_step(Optimizer& optimizer, TrainingProblem& training,
+                               const Dataset& batch, const TrainingConfig& config,
+                               ProblemContext& attempt) {
+    auto model = training.model();
+    auto gradient = make_zero_gradients_like(model);
+    parameters_of(model, gradient).unflatten(attempt.current_gradient);
+    NetworkGradients raw;
+    if (attempt.unclipped_gradient) {
+        raw = make_zero_gradients_like(model);
+        parameters_of(model, raw).unflatten(*attempt.unclipped_gradient);
+    }
+    OptimizerContext context{model, batch, training.objective(), attempt.current_loss, std::move(gradient),
+                             config.execution, config.batch_mode, attempt.unclipped_gradient ? &raw : nullptr};
+    auto result = optimizer.step(context);
+    if (!result.updated) return result;
+    if (attempt.problem.capabilities().proximal) {
+        if (!result.effective_step_size)
+            throw std::runtime_error("A proximal regularizer requires an effective step size.");
+        apply_proximal_updates(model, training.objective(), *result.effective_step_size);
+        result.new_loss = objective_loss(model, batch, training.objective(), config.execution);
+    }
+    auto updated = parameters_of(model);
+    attempt.problem.layout().require_compatible(updated.layout());
+    attempt.problem.parameters().unflatten(updated.flatten());
+    return result;
+}
 
+double maximum_change(const Values& before, const Parameters& after) {
+    double change = 0;
+    for (const auto& block : after)
+        for (std::size_t i = 0; i < block.size(); ++i)
+            change = std::max(change, std::abs(before[block.offset() + i] - block[i]));
+    detail::require_finite<std::overflow_error>(change, "Parameter change");
+    return change;
+}
+
+TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* training,
+                                Optimizer& optimizer, const TrainingConfig& config,
+                                TrainingReport& report) {
+    const bool clipping = config.gradient_clipping.enabled();
+    const auto size = training ? training->dataset().size() : 1;
+    const auto batch_size = get_effective_batch_size(config, size);
+    std::mt19937 engine(config.shuffle_seed);
     for (;;) {
-        const std::vector<std::size_t> order = make_epoch_order(dataset.size(), config, random_engine);
-        for (std::size_t begin = 0; begin < dataset.size(); begin += batch_size) {
-            const std::size_t remaining = dataset.size() - begin;
-            const std::size_t count = std::min(batch_size, remaining);
-            const std::size_t end = begin + count;
-            const Dataset batch = make_batch(dataset, order, begin, end);
-            const double current_loss = objective_loss(network, batch, objective, config.execution);
-            NetworkGradients current_gradient = objective_gradients(network, batch, objective, config.execution);
-            const double current_gradient_norm = clipping
-                ? detail::scaled_gradient_norm(current_gradient) : gradient_l2_norm(current_gradient);
-            if (report.steps == 0)
-                report.initial_loss = current_loss;
-            if (config.gradient_tolerance.has_value() && current_gradient_norm <= *config.gradient_tolerance) {
+        const auto order = config.shuffle ? make_epoch_order(size, config, engine) : std::vector<std::size_t>{};
+        for (std::size_t begin = 0; begin < size; begin += batch_size) {
+            const auto count = std::min(batch_size, size - begin);
+            const auto end = begin + count;
+            Dataset batch;
+            std::optional<OptimizationProblem> subset;
+            if (training && (config.shuffle || count != size)) {
+                const auto& data = training->dataset();
+                if (config.shuffle) batch = make_batch(data, order, begin, end);
+                else batch.assign(data.begin() + begin, data.begin() + end);
+                subset = detail::batch_problem(training->parameters(), training->model(), batch,
+                                               training->objective(), config.execution);
+            }
+            auto& problem = subset ? *subset : full;
+            const auto point = problem.parameters().flatten();
+            const double current_loss = problem.value(point);
+            auto gradient = problem.gradient(point);
+            const double norm = detail::gradient_norm(gradient, clipping);
+            if (report.steps == 0) report.initial_loss = current_loss;
+            if (config.gradient_tolerance && norm <= *config.gradient_tolerance) {
                 report.final_loss = current_loss;
-                report.final_gradient_norm = current_gradient_norm;
+                report.final_gradient_norm = norm;
                 report.final_parameter_change = 0.0;
                 return TrainingStopReason::GradientTolerance;
             }
-            const MLP before_step = network;
-            NetworkGradients raw_gradient;
-            if (clipping) {
-                raw_gradient = current_gradient;
-                clip_gradients(current_gradient, config.gradient_clipping);
-            }
-            OptimizerContext context{
-                network,
-                batch,
-                objective,
-                current_loss,
-                std::move(current_gradient),
-                config.execution,
-                config.batch_mode,
-                clipping ? &raw_gradient : nullptr
-            };
 
-            if (config.observer) config.observer->on_step_begin(report.optimizer_properties);
-            TrainingStepResult step_result = optimizer.step(context);
-            if (step_result.updated && proximal) {
-                if (!step_result.effective_step_size.has_value()) {
-                    throw std::runtime_error(
-                        "Optimizer did not report an effective step size required by a proximal regularizer."
-                    );
+            Values raw;
+            if (clipping) {
+                raw = gradient;
+                if (config.gradient_clipping.groups.empty()) {
+                    clip_gradients(problem.parameters().bind(gradient), config.gradient_clipping.global);
+                } else {
+                    auto structured = make_zero_gradients_like(training->model());
+                    auto blocks = parameters_of(training->model(), structured);
+                    blocks.unflatten(gradient);
+                    clip_gradients(structured, config.gradient_clipping);
+                    blocks.flatten_into(gradient);
                 }
-                apply_proximal_updates(
-                    network,
-                    objective,
-                    *step_result.effective_step_size
-                );
-                step_result.new_loss = objective_loss(network, batch, objective, config.execution);
             }
-            report.final_loss = step_result.new_loss;
-            report.final_gradient_norm = clipping ? current_gradient_norm : step_result.gradient_norm;
-            report.final_parameter_change = parameter_change(before_step, network);
-            if (config.observer) config.observer->on_step_end(step_result);
-            if (!step_result.updated) return TrainingStopReason::OptimizerStopped;
+            ProblemContext context{problem, point, current_loss, gradient, clipping ? &raw : nullptr,
+                                   config.batch_mode, training ? std::optional{count} : std::nullopt,
+                                   training ? &training->model() : nullptr};
+            if (config.observer) config.observer->on_step_begin(report.optimizer_properties);
+            const auto step = optimizer.supports_problems() ? optimizer.apply(context)
+                : legacy_step(optimizer, *training, subset ? batch : training->dataset(), config, context);
+            report.final_loss = step.new_loss;
+            report.final_gradient_norm = clipping ? norm : step.gradient_norm;
+            report.final_parameter_change = maximum_change(point, problem.parameters());
+            if (config.observer) config.observer->on_step_end(step);
+            if (!step.updated) return TrainingStopReason::OptimizerStopped;
 
             report.optimizer_properties = optimizer.properties();
             report.steps = report.optimizer_properties.completed_steps;
             if (config.record_history) {
-                report.losses.push_back(step_result.new_loss);
+                report.losses.push_back(step.new_loss);
                 report.gradient_norms.push_back(report.final_gradient_norm);
                 report.parameter_changes.push_back(report.final_parameter_change);
-                report.step_sizes.push_back(step_result.effective_step_size);
+                report.step_sizes.push_back(step.effective_step_size);
             }
-
-            if (end == dataset.size()) ++report.epochs_completed;
+            if (end == size) ++report.epochs_completed;
             if (config.parameter_change_tolerance && report.final_parameter_change <= *config.parameter_change_tolerance)
                 return TrainingStopReason::ParameterChangeTolerance;
             if (config.max_iterations && report.steps >= *config.max_iterations)
@@ -111,30 +141,93 @@ TrainingStopReason run_training(
         }
     }
 }
-} // namespace
 
-TrainingReport train(
-    MLP& network,
-    const Dataset& dataset,
-    const OptimizerSpec& optimizer,
-    const TrainingConfig& config,
-    const ObjectiveConfig& objective
-) {
-    validate_training_inputs(network, dataset, optimizer, config, objective);
-    auto instance = optimizer.make();
-    if (!instance) throw std::runtime_error("Optimizer factory returned a null optimizer.");
-    instance->reset(network);
+TrainingReport run(OptimizationProblem& full, TrainingProblem* training, Optimizer& optimizer,
+                   const TrainingConfig& config, const OptimizerSpec* spec = nullptr) {
+    validate_training_config(config);
+    if (training) detail::validate_clipping(config.gradient_clipping, training->model().layers.size());
+    if (spec) {
+        validate_batch_mode(config, spec->traits, spec->requirement);
+        detail::validate_problem(full, spec->traits, spec->supports_proximal, spec->requirement);
+    }
+    if (optimizer.supports_problems()) {
+        validate_batch_mode(config, optimizer.traits(), optimizer.requirement());
+        optimizer.initialize(full);
+    } else {
+        if (!training || !spec)
+            throw std::invalid_argument("An MLP-only optimizer requires train() with its specification.");
+        optimizer.reset(training->model());
+    }
 
     TrainingReport report;
-    report.optimizer_name = optimizer.name;
-    report.optimizer_properties = instance->properties();
+    report.optimizer_name = spec ? spec->name : optimizer.name();
+    report.optimizer_properties = optimizer.properties();
     report.optimizer_properties.batch_mode = config.batch_mode;
-
     if (config.observer) config.observer->on_training_begin();
-    report.stop_reason = run_training(network, dataset, *instance, config, objective, report);
+    report.stop_reason = run_training(full, training, optimizer, config, report);
     report.completed = true;
     if (config.observer) config.observer->on_training_end(report);
     return report;
+}
+
+std::unique_ptr<Optimizer> create_instance(const OptimizerSpec& spec) {
+    validate_optimizer_spec(spec);
+    auto instance = spec.make();
+    if (!instance) throw std::runtime_error("Optimizer factory returned a null optimizer.");
+    return instance;
+}
+
+TrainingConfig training_config(const OptimizationConfig& config) {
+    TrainingConfig result;
+    result.max_iterations = config.max_iterations;
+    result.max_epochs.reset();
+    result.gradient_tolerance = config.gradient_tolerance;
+    result.parameter_change_tolerance = config.parameter_change_tolerance;
+    result.record_history = config.record_history;
+    result.gradient_clipping.global = config.gradient_clipping;
+    result.observer = config.observer;
+    return result;
+}
+} // namespace
+
+TrainingReport train(MLP& network, const Dataset& dataset, const OptimizerSpec& optimizer,
+                     const TrainingConfig& config, const ObjectiveConfig& objective) {
+    auto problem = make_problem(network, dataset, objective);
+    return train(problem, optimizer, config);
+}
+
+TrainingReport train(TrainingProblem& problem, const OptimizerSpec& optimizer, const TrainingConfig& config) {
+    validate_training_inputs(problem.model(), problem.dataset(), optimizer, config, problem.objective());
+    auto full = problem.full_batch(config.execution);
+    auto instance = create_instance(optimizer);
+    return run(full, &problem, *instance, config, &optimizer);
+}
+
+TrainingReport train(TrainingProblem& problem, Optimizer& optimizer, const TrainingConfig& config) {
+    auto full = problem.full_batch(config.execution);
+    return run(full, &problem, optimizer, config);
+}
+
+TrainingReport minimize(OptimizationProblem& problem, const OptimizerSpec& spec,
+                        const OptimizationConfig& config) {
+    auto instance = create_instance(spec);
+    return run(problem, nullptr, *instance, training_config(config), &spec);
+}
+
+TrainingReport minimize(OptimizationProblem& problem, Optimizer& optimizer, const OptimizationConfig& config) {
+    return run(problem, nullptr, optimizer, training_config(config));
+}
+
+TrainingReport minimize(Values& point, DifferentiableObjective objective, const OptimizerSpec& optimizer,
+                        const OptimizationConfig& config) {
+    auto problem = make_problem(point, std::move(objective));
+    return minimize(problem, optimizer, config);
+}
+
+TrainingReport minimize(Values& point, DifferentiableObjective objective, Optimizer& optimizer,
+                        const OptimizationConfig& config) {
+    auto problem = make_problem(point, std::move(objective));
+    return minimize(problem, optimizer, config);
 }
 
 void detail::validate_optimizer_objective(const ObjectiveConfig& objective,
@@ -170,11 +263,7 @@ void validate_training_inputs(
     detail::require_nonempty(dataset.size(), "Dataset");
     detail::validate_clipping(config.gradient_clipping, network.layers.size());
 
-    if ((optimizer.requirement == OptimizerRequirement::DeterministicFullBatch)
-        && (config.batch_mode != BatchMode::FullBatch || config.shuffle))
-        throw std::invalid_argument("This optimizer requires deterministic full batch training.");
-    if (!optimizer.supports_batch_mode(config.batch_mode))
-        throw std::invalid_argument("The selected optimizer does not support this batch mode.");
+    validate_batch_mode(config, optimizer.traits, optimizer.requirement);
 }
 
 std::size_t get_effective_batch_size(

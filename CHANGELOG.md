@@ -6,6 +6,10 @@ breaking changes.
 
 ## Unreleased
 
+- Unified built-in optimizers and training around differentiable problems,
+  including custom models, callable objectives, manual steps and optional
+  Hessian-vector products. Added a steepest-descent retry for strict L-BFGS
+  when a history direction satisfies only sufficient decrease.
 - Added validated parameter layouts, mutable and read-only block views,
   MLP and derivative adapters, reversible flattening, norms and transforms.
 - Optimizers manage accepted-step properties and schedule indices directly.

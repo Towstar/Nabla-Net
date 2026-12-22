@@ -14,6 +14,7 @@
 
 #include "gradient_transforms.hpp"
 #include "objective_functions.hpp"
+#include "problem.hpp"
 #include "schedules.hpp"
 
 namespace nablanet {
@@ -84,6 +85,56 @@ struct OptimizerContext {
     }
 };
 
+/// Objective evaluations performed by step() after receiving the current loss
+/// and gradient. LineSearch uses trial evaluations to select an update.
+enum class ObjectiveReevaluation { None, PostUpdateLoss, LineSearch };
+
+/// Method requirements and optional features, independent of the options
+/// chosen for a particular run. Batching and proximal support are on the spec.
+struct OptimizerTraits {
+    bool requires_gradients{true};
+    ObjectiveReevaluation objective_reevaluation{ObjectiveReevaluation::None};
+    bool requires_matrix_parameters{};
+    bool requires_curvature_products{};
+    bool requires_smooth_regularizers{};
+    bool supports_learning_rate_schedule{};
+    bool supports_classical_momentum{};
+    bool supports_nesterov_momentum{};
+    bool supports_dampening{};
+    bool supports_decoupled_weight_decay{};
+    bool supports_cautious_masking{};
+    BatchModeSupport batch_modes{};
+    bool supports_momentum_schedule{};
+    bool supports_weight_decay_schedule{};
+
+    bool requires_objective_reevaluation() const noexcept {
+        return objective_reevaluation != ObjectiveReevaluation::None;
+    }
+
+    bool requires_trial_evaluations() const noexcept {
+        return objective_reevaluation == ObjectiveReevaluation::LineSearch;
+    }
+};
+
+/// Borrowed for one optimizer attempt. All vectors follow problem.layout().
+/// The gradient may be clipped. Use objective_gradient() for line search.
+struct ProblemContext {
+    OptimizationProblem& problem;
+    const Values& point;
+    double current_loss;
+    const Values& current_gradient;
+    const Values* unclipped_gradient{};
+    std::optional<BatchMode> batch_mode{};
+    std::optional<std::size_t> batch_size{};
+    const MLP* report_model{};
+
+    const Values& objective_gradient() const noexcept {
+        return unclipped_gradient ? *unclipped_gradient : current_gradient;
+    }
+    /// Evaluate before committing the candidate. Publish private buffers only after success.
+    TrainingStepResult accept(Values candidate, double step_size) const;
+};
+
 class Optimizer;
 
 namespace detail {
@@ -138,6 +189,15 @@ public:
 
     const OptimizerProperties& properties() const noexcept { return properties_; }
 
+    /// General problem entry points keep pointers to the original step/reset unambiguous.
+    bool supports_problems() const noexcept { return traits_.has_value(); }
+    const OptimizerTraits& traits() const;
+    OptimizerRequirement requirement() const noexcept { return requirement_; }
+    bool supports_proximal() const noexcept { return proximal_; }
+    void initialize(OptimizationProblem& problem);
+    TrainingStepResult advance(OptimizationProblem& problem, const ClipLimits& clipping = {});
+    TrainingStepResult apply(ProblemContext& context);
+
     /// Borrows the live callback without evaluating it. A missing or inactive
     /// schedule returns nullptr. Built-in references remain valid across reset.
     template<class Tag, class Signature>
@@ -148,10 +208,22 @@ public:
     }
 
 protected:
-    /// Implement algorithm-specific state and updates here. During step_impl,
-    /// properties().completed_steps is the zero-based index of this attempt.
-    using detail::OptimizerHooks::reset_impl;
-    using detail::OptimizerHooks::step_impl;
+    Optimizer() = default; // Existing MLP-only subclasses.
+    explicit Optimizer(OptimizerTraits traits, bool supports_proximal = false,
+                       OptimizerRequirement requirement = OptimizerRequirement::MiniBatchCompatible)
+        : traits_(traits), requirement_(requirement), proximal_(supports_proximal) {}
+
+    /// General subclasses pass traits to the constructor and override these hooks.
+    /// Stateless legacy MLP calls may step before an explicit reset.
+    virtual bool requires_buffers() const noexcept { return false; }
+    virtual void reset_problem(const ParameterLayout&) {}
+    virtual TrainingStepResult step_problem(ProblemContext&);
+
+    void reset_impl(const MLP& network) override;
+    TrainingStepResult step_impl(OptimizerContext& context) override;
+
+    void mask_direction(Values& direction, const ProblemContext& context,
+                        DirectionConvention convention = DirectionConvention::Subtract) const;
 
     /// Match each active key with the same stored callable used for updates.
     virtual void query_schedules(ScheduleQuery&) const noexcept {}
@@ -166,42 +238,19 @@ protected:
 private:
     friend class detail::OptimizerCalls;
     friend struct detail::CautiousFactory;
+    TrainingStepResult perform(ProblemContext& context);
+    void clear_observations();
+    void publish(const TrainingStepResult& result, std::optional<BatchMode> mode,
+                 std::optional<std::size_t> batch_size);
+    std::optional<OptimizerTraits> traits_;
+    OptimizerRequirement requirement_{OptimizerRequirement::MiniBatchCompatible};
+    bool proximal_{};
+    std::optional<ParameterLayout> layout_;
     OptimizerProperties properties_{};
 };
 
 // stores a function that creates a new optimizer instance
 using OptimizerFactory = std::function<std::unique_ptr<Optimizer>()>;
-
-/// Objective evaluations performed by step() after receiving the current loss
-/// and gradient. LineSearch uses trial evaluations to select an update.
-enum class ObjectiveReevaluation { None, PostUpdateLoss, LineSearch };
-
-/// Method requirements and optional features, independent of the options
-/// chosen for a particular run. Batching and proximal support are on the spec.
-struct OptimizerTraits {
-    bool requires_gradients{true};
-    ObjectiveReevaluation objective_reevaluation{ObjectiveReevaluation::None};
-    bool requires_matrix_parameters{};
-    bool requires_curvature_products{};
-    bool requires_smooth_regularizers{};
-    bool supports_learning_rate_schedule{};
-    bool supports_classical_momentum{};
-    bool supports_nesterov_momentum{};
-    bool supports_dampening{};
-    bool supports_decoupled_weight_decay{};
-    bool supports_cautious_masking{};
-    BatchModeSupport batch_modes{};
-    bool supports_momentum_schedule{};
-    bool supports_weight_decay_schedule{};
-
-    bool requires_objective_reevaluation() const noexcept {
-        return objective_reevaluation != ObjectiveReevaluation::None;
-    }
-
-    bool requires_trial_evaluations() const noexcept {
-        return objective_reevaluation == ObjectiveReevaluation::LineSearch;
-    }
-};
 
 namespace detail {
 // Only cautious specs need to set a policy on the freshly created optimizer.

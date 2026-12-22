@@ -11,5 +11,6 @@
 #include "objective_functions.hpp"
 #include "optimizers.hpp"
 #include "parameters.hpp"
+#include "problem.hpp"
 #include "schedules.hpp"
 #include "train.hpp"

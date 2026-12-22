@@ -11,7 +11,7 @@ class NablaNetConan(ConanFile):
     license = "MIT"
     homepage = "https://github.com/Towstar/Nabla-Net"
     url = "https://github.com/Towstar/Nabla-Net"
-    description = "A dependency-free C++20 multilayer-perceptron learning library."
+    description = "A dependency-free C++20 optimization and multilayer-perceptron library."
     topics = ("machine-learning", "neural-network", "cpp20", "education")
     package_type = "static-library"
     required_conan_version = ">=2.0"

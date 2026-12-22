@@ -129,6 +129,18 @@ void detail::validate_clipping(const GradientClipping& clipping, std::optional<s
     }
 }
 
+double detail::gradient_norm(const Values& gradient, bool clipped) {
+    if (clipped) {
+        ScaledSquares squares;
+        squares.add(gradient);
+        return squares.scale * std::sqrt(squares.sum);
+    }
+    double sum = 0.0;
+    for (double g : gradient) sum += g * g;
+    detail::require_finite<std::overflow_error>(sum, "Gradient L2 norm");
+    return std::sqrt(sum);
+}
+
 double detail::scaled_gradient_norm(const NetworkGradients& gradient) {
     ScaledSquares squares;
     for (const auto& layer : gradient.layers) {

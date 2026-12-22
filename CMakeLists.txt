@@ -29,6 +29,7 @@ set(NABLANET_CORE_SOURCES
     src/objective_functions.cpp
     src/optimizers.cpp
     src/parameters.cpp
+    src/problem.cpp
     src/train.cpp
     src/wolfe_analysis.cpp
 )
@@ -59,6 +60,9 @@ if(NABLANET_BUILD_EXAMPLES)
     add_executable(nablanet_parameters examples/parameters.cpp)
     target_link_libraries(nablanet_parameters PRIVATE NablaNet::NablaNet)
 
+    add_executable(nablanet_problem examples/problem.cpp)
+    target_link_libraries(nablanet_problem PRIVATE NablaNet::NablaNet)
+
     add_executable(nablanet_concurrency_benchmark examples/concurrency_benchmark.cpp)
     target_link_libraries(nablanet_concurrency_benchmark PRIVATE NablaNet::NablaNet)
 endif()
@@ -78,6 +82,7 @@ if(BUILD_TESTING)
     endfunction()
 
     add_nablanet_test(nablanet_test_parameters tests/test_parameters.cpp Numerics)
+    add_nablanet_test(nablanet_test_problem tests/test_problem.cpp Optimizers)
     add_nablanet_test(nablanet_test_numerics tests/test_numerics.cpp Numerics)
     add_nablanet_test(nablanet_test_validation tests/test_validation.cpp Numerics)
     add_nablanet_test(nablanet_test_norms tests/test_norms.cpp Numerics)

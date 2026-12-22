@@ -1,6 +1,6 @@
 # NablaNet
 
-NablaNet is a dependency-free C++20 multilayer-perceptron library written
+NablaNet is a dependency-free C++20 optimization and multilayer-perceptron library written
 from first principles. It is an MIT-licensed educational project: the public
 API and test suite are designed to make model construction, objectives,
 optimization, and curvature methods inspectable.
@@ -185,6 +185,70 @@ zero-copy access to flat gradients, directions or tangents. The layout is
 shared. `parameter_norm` passes one snapshot to the norm callback. Named
 clipping and cautious masking work directly on the spans. See
 [the parameter example](examples/parameters.cpp).
+
+## Differentiable problems
+
+```cpp
+using namespace nablanet;
+Values point{2, -1};
+DifferentiableObjective bowl{
+    [](const Values& p) { return p[0]*p[0] + 3*p[1]*p[1]; },
+    [](const Values& p) { return Values{2*p[0], 6*p[1]}; },
+    [](const Values&, const Values& v) { return Values{2*v[0], 6*v[1]}; }
+};
+auto result = minimize(point, bowl, make_newton_cg(), {.gradient_tolerance = 1e-9});
+```
+
+The [Rosenbrock example](examples/problem.cpp) runs L-BFGS and Newton-CG
+from the same initial point. Every built-in uses the same optimizer and
+training loop for functions, custom models and MLPs. A bare vector has one
+block named `point`. To retain structure, pass a `Parameters` view or a model
+with a `Parameters parameters()` method to `make_problem(model, bowl)`.
+Capture a layout by value and bind `ConstParameters(layout, p)` inside a
+callback to read the candidate by name.
+
+```cpp
+Values start{2, -1};
+auto problem = make_problem(start, bowl);
+auto optimizer = make_adam().make();
+optimizer->initialize(problem);
+auto step = optimizer->advance(problem);
+auto steps = optimizer->properties().completed_steps;
+```
+
+`initialize` resets buffers and accepted observations. `advance` continues
+from that state. The high-level `minimize` and `train` calls initialize a new
+run, including when given a live instance. `OptimizationConfig` controls the
+iteration budget, tolerances, history, clipping and observer. The report uses
+the existing pre-update gradient norm and post-update loss convention.
+
+`make_problem(mlp, dataset, objective_config)` borrows a model and dataset and
+owns the configuration. Use `train(problem, spec_or_instance, training_config)`
+for batches or `auto full = problem.full_batch()` for manual steps. A full
+batch view owns a scratch model. Rebuild the problem if the architecture,
+activations or storage change. Evaluations of the same adapter are synchronous.
+Batch execution options still govern parallelism within a single evaluation.
+
+Callbacks must evaluate the supplied candidate, return finite values with the
+declared layout and leave accepted storage untouched. Declare nondeterministic
+or nonrepeatable evaluations using `deterministic` and `supports_reevaluation`.
+`capabilities()` reports support for gradient and curvature products,
+reevaluation, matrix blocks and regularization. Newton-CG requires the
+Hessian-vector callback before the first evaluation. MLPs also need the
+corresponding activation and regularizer derivatives. L-BFGS and Newton-CG
+require deterministic full batches. Their trial derivatives are unclipped.
+If a strict L-BFGS history direction achieves only sufficient decrease,
+the solver can retry from steepest descent. Each direction uses the configured
+trial budget. Only a strong-Wolfe acceptance can replace that history.
+
+For a custom general optimizer, pass `OptimizerTraits` to the protected
+`Optimizer` constructor and implement `step_problem(ProblemContext&)`.
+Override `reset_problem(const ParameterLayout&)` for persistent buffers.
+`context.accept(candidate, rate)` applies any proximal update, evaluates the
+loss and scatters the accepted point. Commit private buffers after success.
+See [the custom optimizer and model tests](tests/test_problem.cpp).
+MLP-only subclasses using either original override style remain usable through
+the existing optimizer specification and MLP training entry points.
 
 ## SGD and momentum
 
