@@ -26,35 +26,6 @@ void validate_batch_mode(const TrainingConfig& config, const OptimizerTraits& tr
         throw std::invalid_argument("The selected optimizer does not support this batch mode.");
 }
 
-// Keep the original override contract at the MLP boundary. A legacy optimizer
-// may replace every vector in the candidate. Scatter only its accepted values.
-TrainingStepResult legacy_step(Optimizer& optimizer, TrainingProblem& training,
-                               const Dataset& batch, const TrainingConfig& config,
-                               ProblemContext& attempt) {
-    auto model = training.model();
-    auto gradient = make_zero_gradients_like(model);
-    parameters_of(model, gradient).unflatten(attempt.current_gradient);
-    NetworkGradients raw;
-    if (attempt.unclipped_gradient) {
-        raw = make_zero_gradients_like(model);
-        parameters_of(model, raw).unflatten(*attempt.unclipped_gradient);
-    }
-    OptimizerContext context{model, batch, training.objective(), attempt.current_loss, std::move(gradient),
-                             config.execution, config.batch_mode, attempt.unclipped_gradient ? &raw : nullptr};
-    auto result = optimizer.step(context);
-    if (!result.updated) return result;
-    if (attempt.problem.capabilities().proximal) {
-        if (!result.effective_step_size)
-            throw std::runtime_error("A proximal regularizer requires an effective step size.");
-        apply_proximal_updates(model, training.objective(), *result.effective_step_size);
-        result.new_loss = objective_loss(model, batch, training.objective(), config.execution);
-    }
-    auto updated = parameters_of(model);
-    attempt.problem.layout().require_compatible(updated.layout());
-    detail::commit_candidate(attempt, updated.flatten());
-    return result;
-}
-
 double maximum_change(const Values& before, const Parameters& after) {
     double change = 0;
     for (const auto& block : after)
@@ -117,8 +88,7 @@ TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* trai
                                    config.batch_mode, training ? std::optional{count} : std::nullopt,
                                    training ? &training->model() : nullptr};
             if (config.observer) config.observer->on_step_begin(report.optimizer_properties);
-            const auto step = optimizer.supports_problems() ? optimizer.apply(context)
-                : legacy_step(optimizer, *training, subset ? batch : training->dataset(), config, context);
+            const auto step = optimizer.apply(context);
             report.final_loss = step.new_loss;
             report.final_gradient_norm = clipping ? norm : step.gradient_norm;
             report.final_parameter_change = maximum_change(point, problem.parameters());
@@ -155,18 +125,18 @@ TrainingReport run(OptimizationProblem& full, TrainingProblem* training, Optimiz
         throw std::invalid_argument("Use named or layer-based clipping groups in a run, not both.");
     if (spec) {
         validate_batch_mode(config, spec->traits, spec->requirement);
-        detail::validate_problem(full, spec->traits, spec->supports_proximal, spec->requirement);
+        auto traits = spec->traits;
+        if (!optimizer.supports_problems()) {
+            traits.supports_parameter_groups = true;
+            if (traits.requires_trial_evaluations())
+                for (const auto& group : full.groups())
+                    if (group.learning_rate || group.learning_rate_schedule)
+                        throw std::invalid_argument("Cannot rescale an accepted line-search displacement.");
+        }
+        detail::validate_problem(full, traits, spec->supports_proximal, spec->requirement);
     }
-    if (optimizer.supports_problems()) {
-        validate_batch_mode(config, optimizer.traits(), optimizer.requirement());
-        optimizer.initialize(full);
-    } else {
-        if (!training || !spec)
-            throw std::invalid_argument("An MLP-only optimizer requires train() with its specification.");
-        if (!full.groups().empty() || full.parameters().frozen_count())
-            throw std::invalid_argument("MLP-only optimizer hooks cannot apply group options or freezing.");
-        optimizer.reset(training->model());
-    }
+    validate_batch_mode(config, optimizer.traits(), optimizer.requirement());
+    optimizer.initialize(full);
 
     TrainingReport report;
     report.optimizer_name = spec ? spec->name : optimizer.name();

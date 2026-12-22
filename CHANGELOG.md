@@ -6,6 +6,9 @@ breaking changes.
 
 ## Unreleased
 
+- Extended original MLP callbacks to grouped training and manual MLP steps.
+  Added joint metric proximal updates, owning parameter bindings and checked
+  vector and model rebinding across reallocations.
 - Added block and group freezing, projected derivatives and curvature,
   per-group clipping, learning rates, momentum and decoupled decay. Live
   optimizers expose inherited and overridden schedules and report accepted

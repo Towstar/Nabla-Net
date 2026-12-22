@@ -170,10 +170,12 @@ Parameters variables(layout, {std::span(field), std::span(scale)});
 variables["field"](1, 2, 3) = variables["scale"]();
 ```
 
-A collection or copied block keeps its metadata alive and borrows the numeric
-storage. Keep the owner alive and rebuild views after moving, replacing or
-resizing its storage. Like a span, a const handle can still reference writable
-values. Use `ConstParameters`, a const model or a const buffer for read-only
+Vector and MLP bindings follow reallocations and same-shape replacements.
+Keep the bound object alive. A changed shape or count fails on access.
+Explicit spans and spans returned by `values()` require stable addresses.
+Use `Parameters::own(layout, std::move(values))` or `make_problem(Values{1, 2}, objective)`
+to transfer ownership. A copied block retains owned storage. Like a span,
+a const handle can still reference writable values. Use `ConstParameters`, a const model or a const buffer for read-only
 access. Each block is contiguous and the blocks must be disjoint. The MLP
 adapter walks the separate weights (output by input) and biases of each layer.
 `parameters_of(net, gradient)` uses that order for existing MLP derivatives.
@@ -497,7 +499,13 @@ the same ranges as the optimizer defaults. Unsupported combinations fail
 before the first evaluation. A custom general optimizer must opt into
 `supports_parameter_groups` in its live and specification traits and implement
 the corresponding update semantics using `context.group_for(block)`.
-The MLP-only override interface rejects groups and freezing.
+Original MLP overrides can train directly, via a specification, or through
+`initialize` and `advance` on `training.full_batch()`. The adapter projects
+gradients, clips groups and restores frozen values on a private proposal.
+For first-order methods reporting a positive `effective_step_size`, a group
+rate multiplies the proposed displacement by the group-to-base rate ratio.
+Use `step_problem` for rate-dependent internal state, per-group momentum,
+decay or line searches. The adapter cannot roll back private callback state.
 
 ### Execution and state
 
@@ -519,9 +527,12 @@ The MLP-only override interface rejects groups and freezing.
    on the first accepted update in a changed trainable subspace.
 4. Apply the step, decoupled decay and any proximal terms before publishing
    the accepted state. Built-in L1 and elastic-net thresholding use each
-   block's rate. Frozen or unequal-rate proximal updates require a coordinatewise
-   operator explicitly marked `separable_proximal`. For distinct rates the
-   operator runs once per rate on separate copies of the same candidate.
+   block's rate. A coupled penalty can supply `metric_proximal_update`
+   on either `DifferentiableObjective` or `RegularizationTerm`. It receives
+   `(Values& candidate, std::span<const double> rates)` for one joint solve
+   in flat order. Rate zero means a fixed coordinate. A scalar callback
+   alone supports unequal rates or freezing only when explicitly marked
+   `separable_proximal`. It runs on separate copies for each active rate.
 5. Accepted parameters, buffers, coefficients and counts advance together.
    Rejections and exceptions during a proposal preserve the previous accepted
    state. Side effects in user callbacks cannot be rolled back. An observer

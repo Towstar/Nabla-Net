@@ -247,7 +247,8 @@ public:
     }
 
 protected:
-    Optimizer() = default; // Existing MLP-only subclasses.
+    // The MLP bridge applies proximal updates outside the custom callback.
+    Optimizer() : proximal_(true) {}
     explicit Optimizer(OptimizerTraits traits, bool supports_proximal = false,
                        OptimizerRequirement requirement = OptimizerRequirement::MiniBatchCompatible)
         : traits_(traits), requirement_(requirement), proximal_(supports_proximal) {}
@@ -285,6 +286,7 @@ protected:
 private:
     friend class detail::OptimizerCalls;
     friend struct detail::CautiousFactory;
+    void reset_mlp(OptimizationProblem& problem);
     void configure(ParameterLayout layout, const std::deque<ParameterGroup>& groups);
     bool bias_only(const ParameterGroup& group) const;
     TrainingStepResult grouped_step(ProblemContext& context);

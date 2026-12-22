@@ -9,7 +9,6 @@
 #include <cmath>
 #include <cctype>
 #include <memory>
-#include <map>
 #include <ostream>
 #include <stdexcept>
 #include <utility>
@@ -47,8 +46,8 @@ TrainingStepResult detail::OptimizerCalls::step(OptimizerContext& context) {
 }
 
 const OptimizerTraits& Optimizer::traits() const {
-    if (!traits_) throw std::invalid_argument("An MLP-only optimizer requires its optimizer specification.");
-    return *traits_;
+    static constexpr OptimizerTraits mlp_bridge{.supports_parameter_groups = true};
+    return traits_ ? *traits_ : mlp_bridge;
 }
 
 void Optimizer::reset_impl(const MLP& network) {
@@ -81,6 +80,7 @@ TrainingStepResult Optimizer::step_impl(OptimizerContext& context) {
 
 void Optimizer::initialize(OptimizationProblem& problem) {
     detail::validate_problem(problem, traits(), proximal_, requirement_);
+    if (!supports_problems()) reset_mlp(problem);
     configure(problem.layout(), problem.groups());
     clear_observations();
 }
@@ -140,10 +140,6 @@ TrainingStepResult Optimizer::perform(ProblemContext& context) {
     return step_problem(context);
 }
 
-TrainingStepResult Optimizer::step_problem(ProblemContext&) {
-    throw std::logic_error("A general optimizer must implement step_problem.");
-}
-
 void Optimizer::mask_direction(Values& direction, const ProblemContext& context,
                                DirectionConvention convention) const {
     if (!properties_.cautious_epsilon) return;
@@ -160,38 +156,18 @@ TrainingStepResult ProblemContext::accept(Values candidate, double step_size) co
     result.effective_step_size = step_size;
     detail::require_vector(candidate, point.size(), "Candidate");
     const auto& layout = problem.layout();
-    const auto restore_frozen = [&] {
-        for (const auto& block : layout)
-            if (!block.trainable)
-                std::copy_n(point.begin() + block.offset, block.size, candidate.begin() + block.offset);
-    };
-    restore_frozen();
-    if (problem.capabilities().proximal) {
-        // A scalar proximal operator can be restricted to separate blocks only
-        // when it acts coordinatewise. Evaluate once per distinct active rate.
-        std::map<double, std::vector<std::size_t>> by_rate;
-        for (std::size_t i = 0; i < layout.size(); ++i) {
-            if (!layout[i].trainable) continue;
-            const auto rate = groups.empty() ? step_size : group_for(i).current_step_size.value_or(step_size);
-            by_rate[rate].push_back(i);
-        }
-        if ((by_rate.size() > 1 || layout.frozen_count()) && !problem.separable_proximal())
-            throw std::invalid_argument("Frozen or unequal-rate proximal updates require a separable operator.");
-        if (by_rate.size() == 1) {
-            problem.apply_proximal(candidate, by_rate.begin()->first);
-            restore_frozen();
-        } else {
-            const auto before = candidate;
-            for (const auto& [rate, blocks] : by_rate) {
-                auto trial = before;
-                problem.apply_proximal(trial, rate);
-                for (auto index : blocks) {
-                    const auto& block = layout[index];
-                    std::copy_n(trial.begin() + block.offset, block.size, candidate.begin() + block.offset);
-                }
-            }
+    const bool proximal = problem.capabilities().proximal;
+    Values rates(proximal ? point.size() : 0);
+    for (std::size_t i = 0; i < layout.size(); ++i) {
+        const auto& block = layout[i];
+        if (!block.trainable) {
+            std::copy_n(point.begin() + block.offset, block.size, candidate.begin() + block.offset);
+        } else if (proximal) {
+            const double rate = groups.empty() ? step_size : group_for(i).current_step_size.value_or(step_size);
+            std::fill_n(rates.begin() + block.offset, block.size, rate);
         }
     }
+    if (proximal) problem.apply_proximal(candidate, rates);
     result.new_loss = problem.value(candidate);
     detail::commit_candidate(*this, candidate);
     result.updated = true;

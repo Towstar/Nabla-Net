@@ -53,7 +53,7 @@ private:
 
 template<class T> class BasicParameters;
 
-/// Copies keep metadata alive and borrow the same numeric storage, like std::span.
+/// Copies share the binding and metadata. Resolve vector storage on each access.
 template<class T>
 class BasicParameterView {
 public:
@@ -62,15 +62,20 @@ public:
     const ParameterShape& shape() const noexcept { return info_->shape; }
     ParameterKind kind() const noexcept { return info_->kind; }
     bool trainable() const noexcept { return info_->trainable; }
-    std::size_t size() const noexcept { return values_.size(); }
+    std::size_t size() const noexcept { return info_->size; }
     std::size_t offset() const noexcept { return info_->offset; }
     std::size_t rank() const noexcept { return shape().size(); }
     std::size_t dimension(std::size_t axis) const { return shape().at(axis); }
-    std::span<T> values() const noexcept { return values_; }
+    std::span<T> values() const {
+        if (!resolve_) return values_;
+        auto block = resolve_(*info_);
+        if (block.size() != size()) throw std::invalid_argument("Resized parameter: " + name());
+        return block;
+    }
 
     T& operator[](std::size_t i) const {
         if (i >= size()) throw std::out_of_range("Parameter index out of range.");
-        return values_[i];
+        return values()[i];
     }
     T& at(std::span<const std::size_t> indices) const {
         if (indices.size() != rank()) throw std::invalid_argument("Parameter index rank mismatch.");
@@ -79,7 +84,7 @@ public:
             if (indices[axis] >= shape()[axis]) throw std::out_of_range("Parameter coordinate out of range.");
             i = i * shape()[axis] + indices[axis];
         }
-        return values_[i];
+        return values()[i];
     }
     template<std::integral... Index>
     T& operator()(Index... index) const {
@@ -88,18 +93,24 @@ public:
 
 private:
     friend class BasicParameters<T>;
+    friend struct LayerBindings;
     BasicParameterView(std::shared_ptr<const ParameterInfo> info, std::span<T> values)
         : info_(std::move(info)), values_(values) {}
     std::shared_ptr<const ParameterInfo> info_;
     std::span<T> values_;
+    std::function<std::span<T>(const ParameterInfo&)> resolve_;
 };
 
 /// Bind either a contiguous vector or one disjoint span per parameter.
-/// Destroying, moving or reallocating backing storage invalidates affected views.
+/// A bound vector or model must outlive the binding. Only explicit spans
+/// require stable addresses. Use own() to transfer the storage lifetime.
 /// Use BasicParameters<const double> for read-only access.
 template<class T>
 class BasicParameters {
 public:
+    using BufferType = std::conditional_t<std::is_const_v<T>, const Values, Values>;
+    BasicParameters(ParameterLayout layout, BufferType& flat);
+    static BasicParameters own(ParameterLayout layout, Values values);
     BasicParameters(ParameterLayout layout, std::span<T> flat);
     template<class Buffer> requires std::same_as<std::remove_cv_t<Buffer>, Values>
     BasicParameters(ParameterLayout, Buffer&&) = delete; // Never borrow a temporary vector.
@@ -136,6 +147,8 @@ public:
 
 private:
     template<class> friend class BasicParameters;
+    friend struct LayerBindings;
+    BasicParameters(std::shared_ptr<ParameterLayout> layout, BufferType& flat);
     BasicParameters(std::shared_ptr<ParameterLayout> layout, std::span<T> flat);
     friend class ParameterGroups;
     void set_trainable(std::initializer_list<std::string_view> names, bool enabled);

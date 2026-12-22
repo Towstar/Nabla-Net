@@ -343,6 +343,88 @@ void projected_mlp_and_capabilities() {
     check(p == Values{1, 2}, "Coupled proximal operator was incorrectly restricted");
 }
 
+void metric_proximal() {
+    int calls = 0;
+    // Solve prox of (x-y)^2/2. A coordinate with zero step stays fixed.
+    auto joint = [&](Values& v, std::span<const double> rates) {
+        ++calls;
+        const double delta = (v[0]-v[1])/(1+rates[0]+rates[1]);
+        v[0] -= rates[0]*delta;
+        v[1] += rates[1]*delta;
+    };
+    auto objective = bowl();
+    objective.metric_proximal_update = joint;
+    auto p = make_problem(Parameters::own(ParameterLayout({{"x", {}}, {"y", {}}}), {1, 2}), objective);
+    p.add_group("x", {"x"}).learning_rate = 0.2;
+    p.add_group("y", {"y"}).learning_rate = 0.1;
+    minimize(p, make_sgd(), {.max_iterations = 1});
+    check(calls == 1, "Expected one joint proximal solve");
+    require_near(p.parameters()["x"](), 0.8+0.2/1.3, 1e-14, "Joint proximal x");
+    require_near(p.parameters()["y"](), 1.8-0.1/1.3, 1e-14, "Joint proximal y");
+
+    auto model = make_zero_network({1, 1});
+    model.layers[0].biases[0] = 2;
+    auto term = make_l1_regularization(1.0, true);
+    term.proximal = true;
+    term.proximal_update = {};
+    term.separable_proximal = false;
+    term.add_gradient = {};
+    term.value = [](const MLP& m) {
+        const double d = m.layers[0].weights[0]-m.layers[0].biases[0];
+        return d*d/2;
+    };
+    term.metric_proximal_update = joint;
+    const Dataset data{{{0}, {2}}};
+    auto training = make_problem(model, data, make_objective_config(make_mean_squared_error_objective(), term));
+    training.parameters().freeze("layers.0.biases");
+    training.add_group("w", ParameterKind::Weights).learning_rate = 0.25;
+    train(training, make_sgd());
+    check(calls == 2 && model.layers[0].biases[0] == 2, "Fixed joint coordinate");
+    require_near(model.layers[0].weights[0], 0.4, 1e-14, "Constrained proximal update");
+    auto owned = make_problem(Values{4}, bowl());
+    minimize(owned, make_sgd(), {.max_iterations = 1});
+    check(owned.parameters()[0][0] < 4, "Transferred vector lifetime");
+}
+
+void original_mlp_hooks() {
+    struct Original final : Optimizer {
+        const char* name() const noexcept override { return "Original"; }
+        void reset(const MLP&) override {}
+        TrainingStepResult step(OptimizerContext& ctx) override {
+            apply_gradient(ctx.network, ctx.current_gradient, 0.1);
+            ctx.network.layers[0].biases = Values{99}; // Simulate unmasked state or decay.
+            TrainingStepResult result;
+            result.updated = true;
+            result.effective_step_size = 0.1;
+            return result;
+        }
+    };
+    auto model = make_zero_network({1, 1});
+    model.layer_activations = {Activations::Linear};
+    const Dataset data{{{1}, {2}}};
+    auto training = make_problem(model, data, make_objective_config(make_mean_squared_error_objective()));
+    training.parameters().freeze("layers.0.biases");
+    auto& group = training.add_group("w", ParameterKind::Weights);
+    group.learning_rate_schedule = [](std::size_t i) { return 0.25/(i+1); };
+    group.clipping.max_norm = 1;
+    auto full = training.full_batch();
+    model.layers[0].weights = Values{0};
+    Original optimizer;
+    optimizer.initialize(full);
+    optimizer.advance(full);
+    const auto report = train(training, optimizer, {.max_epochs = 2});
+    require_near(model.layers[0].weights[0], 0.625, 1e-14, "Legacy clipping and scheduled displacement");
+    check(model.layers[0].biases[0] == 0 && report.steps == 2 &&
+        report.optimizer_properties.group("w").current_step_size == 0.125, "Legacy group observations");
+    require_near(report.final_loss, 1.375*1.375, 1e-14, "Projected legacy loss");
+    auto spec = make_custom_optimizer("Original", OptimizerRequirement::MiniBatchCompatible,
+        [] { return std::make_unique<Original>(); });
+    train(training, spec);
+    require_near(model.layers[0].weights[0], 0.875, 1e-14, "Legacy spec");
+    auto flat = make_problem(Values{1}, bowl());
+    reject([&] { optimizer.initialize(flat); });
+}
+
 void atomic_failure() {
     bool bad_rate = false, bad_loss = false, bad_prox = false;
     Values p{1, 2}, reference = p;
@@ -402,6 +484,8 @@ int main() {
         mlp_proximal();
         changing_subspace();
         projected_mlp_and_capabilities();
+        metric_proximal();
+        original_mlp_hooks();
         atomic_failure();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

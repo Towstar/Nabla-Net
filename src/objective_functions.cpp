@@ -3,6 +3,7 @@
 #include "detail/execution.hpp"
 #include "detail/validation.hpp"
 
+#include <nablanet/parameters.hpp>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -757,7 +758,7 @@ void validate_objective_config(const ObjectiveConfig& config)
             );
         }
         if (term.proximal) {
-            if (!term.proximal_update) {
+            if (!term.proximal_update && !term.metric_proximal_update) {
                 throw std::invalid_argument(
                     "Proximal regularization term must provide proximal callback."
                 );
@@ -853,7 +854,14 @@ void apply_proximal_updates(
     MLP candidate = network;
     for (const RegularizationTerm& term : config.regularizers) {
         if (term.proximal) {
-            term.proximal_update(candidate, effective_step_size);
+            if (term.metric_proximal_update) {
+                auto parameters = parameters_of(candidate);
+                auto flat = parameters.flatten();
+                term.metric_proximal_update(flat, Values(flat.size(), effective_step_size));
+                parameters.unflatten(flat);
+            } else {
+                term.proximal_update(candidate, effective_step_size);
+            }
             validate_network(candidate);
         }
     }

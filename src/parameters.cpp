@@ -102,6 +102,29 @@ BasicParameters<T>::BasicParameters(ParameterLayout layout, std::span<T> flat)
     : BasicParameters(std::make_shared<ParameterLayout>(std::move(layout)), flat) {}
 
 template<class T>
+BasicParameters<T>::BasicParameters(std::shared_ptr<ParameterLayout> layout, BufferType& flat)
+    : BasicParameters(std::move(layout), std::span<T>(flat)) {
+    for (auto& view : views_) {
+        view.resolve_ = [&flat, count = total_count()](const ParameterInfo& info) {
+            detail::require_size(flat.size(), count, "Flat parameters");
+            return std::span<T>(flat).subspan(info.offset, info.size);
+        };
+    }
+}
+
+template<class T>
+BasicParameters<T>::BasicParameters(ParameterLayout layout, BufferType& flat)
+    : BasicParameters(std::make_shared<ParameterLayout>(std::move(layout)), flat) {}
+
+template<class T>
+BasicParameters<T> BasicParameters<T>::own(ParameterLayout layout, Values values) {
+    // Aliasing ownership keeps the fixed-size storage alive in copied views.
+    struct Storage { ParameterLayout layout; Values values; };
+    auto storage = std::make_shared<Storage>(Storage{std::move(layout), std::move(values)});
+    return BasicParameters({storage, &storage->layout}, std::span<T>(storage->values));
+}
+
+template<class T>
 Values BasicParameters<T>::flatten() const {
     Values result(total_count());
     flatten_into(result);
@@ -162,26 +185,39 @@ ParameterLayout parameter_layout(const MLP& network) {
     return ParameterLayout(std::move(specs));
 }
 
-namespace {
-template<class T, class Storage>
-BasicParameters<T> bind_layers(const MLP& network, Storage& storage) {
-    std::vector<std::span<T>> blocks;
-    blocks.reserve(2 * storage.layers.size());
-    for (auto& layer : storage.layers) {
-        blocks.emplace_back(layer.weights);
-        blocks.emplace_back(layer.biases);
+struct LayerBindings {
+    template<class T, class Storage>
+    static BasicParameters<T> bind(const MLP& network, Storage& storage) {
+        std::vector<std::span<T>> blocks;
+        blocks.reserve(2 * storage.layers.size());
+        for (auto& layer : storage.layers) {
+            blocks.emplace_back(layer.weights);
+            blocks.emplace_back(layer.biases);
+        }
+        BasicParameters<T> result(parameter_layout(network), std::move(blocks));
+        for (auto& view : result.views_) {
+            view.resolve_ = [&storage, count = storage.layers.size()](const ParameterInfo& info) {
+                detail::require_size(storage.layers.size(), count, "Layer count");
+                auto& layer = storage.layers[*info.layer];
+                if constexpr (std::is_same_v<std::remove_const_t<Storage>, MLP>) {
+                    detail::require_size(layer.output_size, info.shape[0], info.name);
+                    if (info.kind == ParameterKind::Weights)
+                        detail::require_size(layer.input_size, info.shape[1], info.name);
+                }
+                return std::span<T>(info.kind == ParameterKind::Weights ? layer.weights : layer.biases);
+            };
+        }
+        return result;
     }
-    return {parameter_layout(network), std::move(blocks)};
-}
-} // namespace
+};
 
-Parameters parameters_of(MLP& network) { return bind_layers<double>(network, network); }
-ConstParameters parameters_of(const MLP& network) { return bind_layers<const double>(network, network); }
+Parameters parameters_of(MLP& network) { return LayerBindings::bind<double>(network, network); }
+ConstParameters parameters_of(const MLP& network) { return LayerBindings::bind<const double>(network, network); }
 ParameterGradients parameters_of(const MLP& network, NetworkGradients& gradient) {
-    return bind_layers<double>(network, gradient);
+    return LayerBindings::bind<double>(network, gradient);
 }
 ConstParameters parameters_of(const MLP& network, const NetworkGradients& gradient) {
-    return bind_layers<const double>(network, gradient);
+    return LayerBindings::bind<const double>(network, gradient);
 }
 
 } // namespace nablanet

@@ -126,7 +126,7 @@ void Optimizer::configure(ParameterLayout layout, const std::deque<ParameterGrou
     for (std::size_t i = 0; i < groups.size(); ++i) {
         const auto& group = groups[i];
         validate_option(group.learning_rate, group.learning_rate_schedule,
-                        traits().supports_learning_rate_schedule, "learning rate");
+                        traits().supports_learning_rate_schedule || !supports_problems(), "learning rate");
         validate_option(group.momentum, group.momentum_schedule,
                         defaults.mode != MomentumMode::None, "momentum");
         validate_option(group.weight_decay, group.weight_decay_schedule,
@@ -190,6 +190,12 @@ TrainingStepResult Optimizer::grouped_step(ProblemContext& context) {
             }
             if (block.trainable != last_trainable_[index]) attempt.mask_changed = true;
         }
+        if (!supports_problems() && state.trainable_count &&
+            (group.learning_rate || group.learning_rate_schedule)) {
+            state.scheduled_method = true;
+            state.current_step_size = group.learning_rate ? *group.learning_rate : group.learning_rate_schedule(step);
+            detail::require_positive(*state.current_step_size, "Learning rate");
+        }
         if (!state.trainable_count || !traits().supports_learning_rate_schedule) continue;
         state.scheduled_method = true;
         state.current_step_size = resolve(group.learning_rate, group.learning_rate_schedule, rate,
@@ -224,7 +230,8 @@ TrainingStepResult Optimizer::grouped_step(ProblemContext& context) {
             result.record_schedule_value(schedules::learning_rate, *result.effective_step_size);
     } else {
         for (auto& group : pending)
-            if (group.trainable_count) group.current_step_size = result.effective_step_size;
+            if (group.trainable_count && !group.current_step_size) group.current_step_size = result.effective_step_size;
+        result.effective_step_size = common_value(pending, &GroupProperties::current_step_size);
     }
     for (std::size_t i = 0; i < layout.size(); ++i) {
         last_trainable_[i] = layout[i].trainable;

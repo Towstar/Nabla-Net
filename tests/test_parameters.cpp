@@ -20,6 +20,31 @@ void reject(auto action) {
     throw std::runtime_error("Expected parameter validation failure.");
 }
 
+void test_relocation() {
+    Values v{1, 2};
+    Parameters tracked(ParameterLayout({{"v", {2}}}), v);
+    auto block = tracked[0];
+    v = Values{3, 4};
+    block[0] += 1;
+    check(v[0] == 4 && tracked.flatten() == v);
+    v.resize(1);
+    reject([&] { tracked.unflatten(Values{5, 6}); });
+    reject([&] { block[0]; });
+    auto owned = Parameters::own(ParameterLayout({{"scalar", {}}}), {4})[0];
+    check(owned() == 4);
+    auto net = make_zero_network({2, 1});
+    auto weights = parameters_of(net)[0];
+    auto gradient = make_zero_gradients_like(net);
+    auto biases = parameters_of(net, gradient)[1];
+    net = make_zero_network({2, 1});
+    gradient = make_zero_gradients_like(net);
+    weights[0] = 7;
+    biases[0] = 2;
+    check(net.layers[0].weights[0] == 7 && gradient.layers[0].biases[0] == 2);
+    net = make_zero_network({1, 2});
+    reject([&] { weights[0]; });
+}
+
 void test_layout() {
     ParameterLayout layout({{"tensor", {2, 3, 4}}, {"scale", {}, ParameterKind::Other, false}});
     Values values(25);
@@ -97,6 +122,7 @@ void test_mlp() {
 } // namespace
 
 int main() {
+    test_relocation();
     test_layout();
     test_mlp();
 }

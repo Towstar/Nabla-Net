@@ -5,6 +5,8 @@
 
 namespace nablanet {
 
+namespace detail { struct MLPEvaluator; }
+
 /// Evaluate the supplied point. Never mutate accepted storage from a callback.
 struct DifferentiableObjective {
     std::function<double(const Values&)> value;
@@ -16,6 +18,7 @@ struct DifferentiableObjective {
     std::function<void(Values&, double)> proximal_update{};
     // Opt in only for coordinatewise operators, e.g. soft thresholding.
     bool separable_proximal{};
+    MetricProximalUpdate metric_proximal_update{};
 };
 
 struct ProblemCapabilities {
@@ -38,12 +41,20 @@ public:
     Values gradient(const Values& point) const;
     Values hessian_vector_product(const Values& point, const Values& tangent) const;
     void apply_proximal(Values& candidate, double rate) const;
+    void apply_proximal(Values& candidate, std::span<const double> rates) const;
+    bool supports_metric_proximal() const noexcept {
+        return objective_.separable_proximal || bool(objective_.metric_proximal_update);
+    }
     bool separable_proximal() const noexcept { return objective_.separable_proximal; }
 
 private:
+    friend class Optimizer;
+    friend struct detail::MLPEvaluator;
+    std::shared_ptr<detail::MLPEvaluator> mlp_;
     DifferentiableObjective objective_;
 };
 
+OptimizationProblem make_problem(Values&& point, DifferentiableObjective objective);
 OptimizationProblem make_problem(Values& point, DifferentiableObjective objective);
 OptimizationProblem make_problem(Parameters parameters, DifferentiableObjective objective);
 
