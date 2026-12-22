@@ -6,5 +6,5 @@ int main()
     const nablanet::ObjectiveFunctions objective =
         nablanet::make_exponential_objective();
 
-    return nablanet::parameter_count(network) == 2 && objective.sample_loss ? 0 : 1;
+    return nablanet::parameters_of(network).total_count() == 2 && objective.sample_loss ? 0 : 1;
 }

@@ -6,6 +6,8 @@ breaking changes.
 
 ## Unreleased
 
+- Added validated parameter layouts, mutable and read-only block views,
+  MLP and derivative adapters, reversible flattening, norms and transforms.
 - Optimizers manage accepted-step properties and schedule indices directly.
   Existing `reset` and `step` overrides remain supported. New subclasses can
   implement `reset_impl` and `step_impl` for automatic tracking on direct calls.

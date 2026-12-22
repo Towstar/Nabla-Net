@@ -27,6 +27,9 @@ int main()
     nablanet::MLP network = nablanet::make_zero_network({ 1, 1 });
     network.layers[0].weights[0] = 3.0;
     network.layers[0].biases[0] = 4.0;
+    auto parameters = nablanet::parameters_of(network);
+    if (parameters["layers.0.weights"](0, 0) != 3.0 ||
+        parameters.flatten() != nablanet::Values{3.0, 4.0}) return 1;
     const auto l2 = nablanet::make_lp_norm(2.0);
     const auto sgd = nablanet::make_sgd();
     const auto* options = sgd.configuration<nablanet::SGDOptions>();

@@ -10,5 +10,6 @@
 #include "norms.hpp"
 #include "objective_functions.hpp"
 #include "optimizers.hpp"
+#include "parameters.hpp"
 #include "schedules.hpp"
 #include "train.hpp"

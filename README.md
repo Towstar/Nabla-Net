@@ -142,6 +142,50 @@ symbols live in `namespace nablanet`:
 const nablanet::MLP network = nablanet::make_mlp({2, 3, 1}, 7);
 ```
 
+## Named parameters
+
+```cpp
+using namespace nablanet;
+auto net = make_mlp({3, 2, 1}, 42);
+auto p = parameters_of(net);
+Values saved = p.flatten();
+p["layers.0.weights"](1, 2) = 0.25;
+p.unflatten(saved);
+
+Values buffer(p.total_count());
+ParameterTangent tangent = p.bind(buffer);
+tangent["layers.1.biases"](0) = 1.0;
+```
+
+`ParameterLayout` owns names, shapes, kinds, optional layer indices and
+trainability flags. Blocks follow declaration order with contiguous logical
+offsets. The last axis varies fastest. An empty shape is a scalar. Dimensions
+must be positive and counts must fit in `size_t`. Compatibility compares names,
+shapes, kinds and layers in order. Trainability does not change storage.
+
+```cpp
+ParameterLayout layout({{"field", {2, 3, 4}}, {"scale", {}}});
+Values field(24), scale{1};
+Parameters variables(layout, {std::span(field), std::span(scale)});
+variables["field"](1, 2, 3) = variables["scale"]();
+```
+
+A collection or copied block keeps its metadata alive and borrows the numeric
+storage. Keep the owner alive and rebuild views after moving, replacing or
+resizing its storage. Like a span, a const handle can still reference writable
+values. Use `ConstParameters`, a const model or a const buffer for read-only
+access. Each block is contiguous and the blocks must be disjoint. The MLP
+adapter walks the separate weights (output by input) and biases of each layer.
+`parameters_of(net, gradient)` uses that order for existing MLP derivatives.
+
+`flatten()` returns an independent vector. `flatten_into(span)` reuses a buffer.
+`unflatten(span)` validates length and finiteness before restoring every block,
+including frozen values. Partial buffer overlap is rejected. Use `bind` for
+zero-copy access to flat gradients, directions or tangents. The layout is
+shared. `parameter_norm` passes one snapshot to the norm callback. Named
+clipping and cautious masking work directly on the spans. See
+[the parameter example](examples/parameters.cpp).
+
 ## SGD and momentum
 
 `make_sgd()` uses plain SGD. Select a momentum mode through `SGDOptions`.

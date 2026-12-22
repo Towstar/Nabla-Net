@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mlp.hpp"
+#include "parameters.hpp"
 
 #include <cstddef>
 #include <optional>
@@ -19,8 +19,6 @@ struct ClipLimits {
     ValueClipMode value_mode{ValueClipMode::Clamp};
     bool enabled() const noexcept { return max_value || min_value || max_norm; }
 };
-
-enum class ParameterKind { Weights, Biases };
 
 struct ParameterBlock {
     std::size_t layer;
@@ -43,11 +41,19 @@ struct GradientClipping {
 /// With symmetric bounds this is infinity-norm clipping. Invalid input leaves gradients intact.
 void clip_gradients(NetworkGradients& gradient, const GradientClipping& clipping);
 
+/// Clip all blocks together, without flattening.
+void clip_gradients(const ParameterGradients& gradient, const ClipLimits& limits);
+
 enum class DirectionConvention { Subtract, Add };
 
 /// Keeps strictly descending coordinates and scales them by N / (active + epsilon).
 /// Subtract denotes a gradient-like direction in p -= rate * direction.
 void apply_cautious_mask(NetworkGradients& direction, const NetworkGradients& gradient,
+                        double epsilon = 1.0,
+                        DirectionConvention convention = DirectionConvention::Subtract);
+
+
+void apply_cautious_mask(const ParameterDirection& direction, const ConstParameters& gradient,
                         double epsilon = 1.0,
                         DirectionConvention convention = DirectionConvention::Subtract);
 
