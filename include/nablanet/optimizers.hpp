@@ -7,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <iosfwd>
 #include <utility>
 #include <vector>
@@ -30,7 +31,7 @@ struct BatchModeSupport {
     bool stochastic{true};
 };
 
-/// Live observations. The step size belongs to the last accepted update.
+/// Live observations. Coefficients belong to the last accepted update.
 struct OptimizerProperties {
     bool cautious{};
     std::optional<double> cautious_epsilon{};
@@ -38,6 +39,21 @@ struct OptimizerProperties {
     std::optional<std::size_t> batch_size{};
     std::size_t completed_steps{};
     std::optional<double> current_step_size{};
+    std::optional<double> current_momentum{};
+    std::optional<double> current_weight_decay{};
+    detail::AdditionalScheduleValues additional_schedule_values{};
+
+    /// Borrow a reported value from this snapshot. Missing values return nullptr.
+    template<class Tag, class Signature>
+    [[nodiscard]] const typename ScheduleKey<Tag, Signature>::value_type*
+    last_schedule_value(ScheduleKey<Tag, Signature> key) const noexcept {
+        if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::MomentumTag>>)
+            return current_momentum ? &*current_momentum : nullptr;
+        else if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::WeightDecayTag>>)
+            return current_weight_decay ? &*current_weight_decay : nullptr;
+        else
+            return additional_schedule_values.find(key);
+    }
 };
 
 struct OptimizerSpec;

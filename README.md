@@ -248,6 +248,49 @@ void query_schedules(nablanet::ScheduleQuery& query) const noexcept override {
 const auto* budget = instance->schedule(solver::iteration_budget);
 ```
 
+### Values used by the last accepted step
+
+`properties().current_momentum` and `properties().current_weight_decay` are
+optional scalars like `current_step_size`. Both fixed coefficients and values
+from callbacks are captured. A coefficient of zero is present. Plain SGD
+leaves momentum empty, and plain Adam leaves weight decay empty.
+
+```cpp
+const auto& state = instance->properties();
+const auto momentum_used = state.current_momentum;
+const auto decay_used = state.current_weight_decay;
+const auto* rate_used = state.last_schedule_value(schedules::learning_rate);
+```
+
+These queries read the accepted step's values without calling any schedule.
+Before the first acceptance and after reset, the values are empty. A rejected
+or throwing attempt preserves the previous accepted values. An accepted step
+replaces them, so a value omitted by that step becomes empty. The training
+report exposes the same queries on `report.optimizer_properties` even with
+`record_history = false`.
+
+Custom optimizers report the value they used on their `TrainingStepResult`.
+For example, a solver can record its integer budget before committing the
+parameter update.
+
+```cpp
+// Inside the custom step, use budget_used for the solve.
+const auto budget_used = budget_(update_index);
+result.record_schedule_value(solver::iteration_budget, budget_used);
+
+// After the step, this is a const std::size_t*.
+const auto* used = instance->properties().last_schedule_value(solver::iteration_budget);
+```
+
+Use the same reporting call with `schedules::momentum` or
+`schedules::weight_decay` to populate the named fields. Built-in scheduled
+methods also report `schedules::learning_rate`. A custom method that scales a
+scheduled rate can report the original rate under that key and put the final
+multiplier in `effective_step_size`. A Wolfe step reports its accepted step
+size and leaves the learning-rate key empty. Typed lookups return `nullptr`
+for an absent key. A pointer borrows from its properties snapshot. Copy the
+properties to keep that snapshot across later updates or reset.
+
 ## Clipping and cautious updates
 
 Clipping bounds the batch gradient. Cautious masking acts later, on the

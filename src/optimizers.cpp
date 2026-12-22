@@ -46,6 +46,9 @@ public:
             properties_.batch_mode = context.batch_mode;
             properties_.batch_size = context.batch.size();
             properties_.current_step_size = result.effective_step_size;
+            properties_.current_momentum = result.effective_momentum;
+            properties_.current_weight_decay = result.effective_weight_decay;
+            properties_.additional_schedule_values = result.additional_schedule_values;
             ++properties_.completed_steps;
         }
         implementation_->properties_ = properties_;
@@ -147,6 +150,7 @@ namespace
         result.previous_loss = context.current_loss;
         result.gradient_norm = input_gradient_norm(context);
         result.effective_step_size = rate;
+        result.record_schedule_value(schedules::learning_rate, rate);
         result.new_loss = objective_loss(candidate, context.batch, context.objective, context.execution);
         result.updated = true;
         return result;
@@ -248,12 +252,14 @@ namespace
             const auto& gradient = context.current_gradient;
             NetworkGradients next_velocity;
             NetworkGradients direction = gradient;
+            std::optional<double> used_momentum;
             if (options_.momentum_mode != MomentumMode::None) {
                 double momentum = options_.momentum;
                 if (options_.momentum_schedule) {
                     momentum = options_.momentum_schedule(update_index_);
                     validate_momentum(momentum, options_.momentum_mode);
                 }
+                used_momentum = momentum;
                 next_velocity = scaled_gradient(velocity_, momentum);
                 const double gradient_weight = update_index_ == 0 ? 1.0 : 1.0 - options_.dampening;
                 add_scaled(next_velocity, gradient, gradient_weight);
@@ -267,6 +273,7 @@ namespace
             MLP candidate = scheduled_candidate(context.network, direction, rate);
 
             auto result = evaluate_scheduled_update(context, candidate, rate);
+            result.effective_momentum = used_momentum;
             context.network = std::move(candidate);
             velocity_ = std::move(next_velocity);
             ++update_index_;
@@ -349,14 +356,11 @@ namespace
     class AdamOptimizer final : public Optimizer {
     public:
         explicit AdamOptimizer(AdamOptions options)
-            : options_{std::move(options.learning_rate_schedule), options.beta1, options.beta2, options.epsilon, 0.0},
-              name_("Adam") {}
+            : options_(std::move(options)), name_("Adam") {}
         explicit AdamOptimizer(AdamWOptions options)
-            : options_(std::move(options)), name_("AdamW") {}
+            : AdamOptimizer(std::move(options), "AdamW") {}
         explicit AdamOptimizer(CAdamWOptions options)
-            : options_{std::move(options.learning_rate_schedule), options.beta1, options.beta2, options.epsilon,
-                       options.weight_decay, options.decay_biases, std::move(options.weight_decay_schedule)},
-              name_("CAdamW") {}
+            : AdamOptimizer(std::move(options), "CAdamW") {}
 
         const char* name() const noexcept override { return name_; }
 
@@ -372,10 +376,10 @@ namespace
             validate_step_context(context);
             detail::require_gradient_shape(first_moment_, context.network);
             const double rate = scheduled_rate(options_.learning_rate_schedule, update_index_);
-            double decay = options_.weight_decay;
-            if (options_.weight_decay_schedule) {
-                decay = options_.weight_decay_schedule(update_index_);
-                detail::require_nonnegative(decay, "Weight decay");
+            auto decay = weight_decay_;
+            if (weight_decay_schedule_) {
+                decay = weight_decay_schedule_(update_index_);
+                detail::require_nonnegative(*decay, "Weight decay");
             }
             const double correction1 = 1.0 - std::pow(options_.beta1, update_index_ + 1);
             const double correction2 = 1.0 - std::pow(options_.beta2, update_index_ + 1);
@@ -389,8 +393,9 @@ namespace
                 return (first / correction1) / (std::sqrt(second / correction2) + options_.epsilon);
             }, next_first, next_second);
             mask_direction(direction, context.current_gradient);
-            MLP candidate = scheduled_candidate(context.network, direction, rate, decay, options_.decay_biases);
+            MLP candidate = scheduled_candidate(context.network, direction, rate, decay.value_or(0.0), decay_biases_);
             auto result = evaluate_scheduled_update(context, candidate, rate);
+            result.effective_weight_decay = decay;
             context.network = std::move(candidate);
             first_moment_ = std::move(next_first);
             second_moment_ = std::move(next_second);
@@ -399,13 +404,22 @@ namespace
         }
 
     private:
+        template<class Options>
+        AdamOptimizer(Options options, const char* name)
+            : options_{std::move(options.learning_rate_schedule), options.beta1, options.beta2, options.epsilon},
+              name_(name), weight_decay_(options.weight_decay), decay_biases_(options.decay_biases),
+              weight_decay_schedule_(std::move(options.weight_decay_schedule)) {}
+
         void query_schedules(ScheduleQuery& query) const noexcept override {
             query.match(schedules::learning_rate, options_.learning_rate_schedule);
-            query.match(schedules::weight_decay, options_.weight_decay_schedule);
+            query.match(schedules::weight_decay, weight_decay_schedule_);
         }
 
-        AdamWOptions options_;
+        AdamOptions options_;
         const char* name_;
+        std::optional<double> weight_decay_{};
+        bool decay_biases_{};
+        Schedule<double> weight_decay_schedule_{};
         NetworkGradients first_moment_;
         NetworkGradients second_moment_;
         std::size_t update_index_{};

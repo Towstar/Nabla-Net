@@ -6,6 +6,9 @@ breaking changes.
 
 ## Unreleased
 
+- Optimizer properties and training reports expose the momentum and weight
+  decay used by the last accepted step. Custom optimizers can report values
+  under typed schedule keys for lookup without evaluating their callbacks.
 - Added typed lookup of live optimizer schedule callables, including custom
   keys and signatures. SGD momentum and AdamW/CAdamW weight decay now
   accept per-update schedules alongside the existing scalar options.
