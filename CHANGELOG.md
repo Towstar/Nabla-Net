@@ -6,6 +6,10 @@ breaking changes.
 
 ## Unreleased
 
+- Added block and group freezing, projected derivatives and curvature,
+  per-group clipping, learning rates, momentum and decoupled decay. Live
+  optimizers expose inherited and overridden schedules and report accepted
+  group coefficients atomically. First-order state pauses for frozen blocks.
 - Unified built-in optimizers and training around differentiable problems,
   including custom models, callable objectives, manual steps and optional
   Hessian-vector products. Added a steepest-descent retry for strict L-BFGS

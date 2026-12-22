@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cctype>
 #include <memory>
+#include <map>
 #include <ostream>
 #include <stdexcept>
 #include <utility>
@@ -52,9 +53,7 @@ const OptimizerTraits& Optimizer::traits() const {
 
 void Optimizer::reset_impl(const MLP& network) {
     if (!traits_) return detail::OptimizerHooks::reset_impl(network);
-    auto layout = parameter_layout(network);
-    reset_problem(layout);
-    layout_ = std::move(layout);
+    configure(parameter_layout(network), {});
 }
 
 TrainingStepResult Optimizer::step_impl(OptimizerContext& context) {
@@ -82,9 +81,7 @@ TrainingStepResult Optimizer::step_impl(OptimizerContext& context) {
 
 void Optimizer::initialize(OptimizationProblem& problem) {
     detail::validate_problem(problem, traits(), proximal_, requirement_);
-    auto layout = problem.layout();
-    reset_problem(layout);
-    layout_ = std::move(layout);
+    configure(problem.layout(), problem.groups());
     clear_observations();
 }
 
@@ -96,9 +93,9 @@ TrainingStepResult Optimizer::advance(OptimizationProblem& problem, const ClipLi
     const double loss = problem.value(point);
     auto gradient = problem.gradient(point);
     Values raw;
-    if (clipping.enabled()) {
+    if (clipping.enabled() || detail::group_clipping(groups_)) {
         raw = gradient;
-        clip_gradients(problem.parameters().bind(gradient), clipping);
+        detail::clip_groups(problem.parameters().bind(gradient), groups_, clipping);
     }
     ProblemContext context{problem, point, loss, gradient, raw.empty() ? nullptr : &raw, BatchMode::FullBatch};
     return apply(context);
@@ -114,14 +111,32 @@ TrainingStepResult Optimizer::perform(ProblemContext& context) {
     detail::validate_problem(context.problem, traits(), proximal_, requirement_);
     if (!layout_) throw std::logic_error("Initialize the optimizer before stepping.");
     layout_->require_compatible(context.problem.layout());
-    if (context.batch_mode && requirement_ == OptimizerRequirement::DeterministicFullBatch &&
-        *context.batch_mode != BatchMode::FullBatch)
-        throw std::invalid_argument("Optimizer requires full batches.");
+    if (context.batch_mode) {
+        const auto mode = *context.batch_mode;
+        const auto& modes = traits().batch_modes;
+        const bool supported = mode == BatchMode::FullBatch ? modes.full_batch :
+            mode == BatchMode::MiniBatch ? modes.mini_batch : mode == BatchMode::Stochastic && modes.stochastic;
+        if (!supported || (requirement_ == OptimizerRequirement::DeterministicFullBatch && mode != BatchMode::FullBatch))
+            throw std::invalid_argument("Optimizer does not support this batch mode.");
+    }
     detail::require_finite(context.current_loss, "Current loss");
     detail::require_vector(context.point, layout_->total_count(), "Current point");
     detail::require_vector(context.current_gradient, context.point.size(), "Gradient");
     if (context.unclipped_gradient)
         detail::require_vector(*context.unclipped_gradient, context.point.size(), "Objective derivative");
+    if (traits().supports_parameter_groups) {
+        for (const auto& block : context.problem.parameters()) {
+            if (block.trainable()) continue;
+            for (std::size_t j = 0; j < block.size(); ++j) {
+                const auto i = block.offset() + j;
+                if (context.point[i] != block[j] || std::signbit(context.point[i]) != std::signbit(block[j]))
+                    throw std::invalid_argument("A frozen coordinate differs from the accepted point.");
+                if (context.current_gradient[i] != 0 || context.objective_gradient()[i] != 0)
+                    throw std::invalid_argument("Frozen coordinates require a projected gradient.");
+            }
+        }
+        return grouped_step(context);
+    }
     return step_problem(context);
 }
 
@@ -143,9 +158,42 @@ TrainingStepResult ProblemContext::accept(Values candidate, double step_size) co
     result.previous_loss = current_loss;
     result.gradient_norm = detail::gradient_norm(current_gradient, unclipped_gradient != nullptr);
     result.effective_step_size = step_size;
-    problem.apply_proximal(candidate, step_size);
+    detail::require_vector(candidate, point.size(), "Candidate");
+    const auto& layout = problem.layout();
+    const auto restore_frozen = [&] {
+        for (const auto& block : layout)
+            if (!block.trainable)
+                std::copy_n(point.begin() + block.offset, block.size, candidate.begin() + block.offset);
+    };
+    restore_frozen();
+    if (problem.capabilities().proximal) {
+        // A scalar proximal operator can be restricted to separate blocks only
+        // when it acts coordinatewise. Evaluate once per distinct active rate.
+        std::map<double, std::vector<std::size_t>> by_rate;
+        for (std::size_t i = 0; i < layout.size(); ++i) {
+            if (!layout[i].trainable) continue;
+            const auto rate = groups.empty() ? step_size : group_for(i).current_step_size.value_or(step_size);
+            by_rate[rate].push_back(i);
+        }
+        if ((by_rate.size() > 1 || layout.frozen_count()) && !problem.separable_proximal())
+            throw std::invalid_argument("Frozen or unequal-rate proximal updates require a separable operator.");
+        if (by_rate.size() == 1) {
+            problem.apply_proximal(candidate, by_rate.begin()->first);
+            restore_frozen();
+        } else {
+            const auto before = candidate;
+            for (const auto& [rate, blocks] : by_rate) {
+                auto trial = before;
+                problem.apply_proximal(trial, rate);
+                for (auto index : blocks) {
+                    const auto& block = layout[index];
+                    std::copy_n(trial.begin() + block.offset, block.size, candidate.begin() + block.offset);
+                }
+            }
+        }
+    }
     result.new_loss = problem.value(candidate);
-    problem.parameters().unflatten(candidate);
+    detail::commit_candidate(*this, candidate);
     result.updated = true;
     return result;
 }
@@ -191,7 +239,8 @@ namespace
     constexpr OptimizerTraits scheduled_traits{
         .objective_reevaluation = ObjectiveReevaluation::PostUpdateLoss,
         .supports_learning_rate_schedule = true,
-        .supports_cautious_masking = true
+        .supports_cautious_masking = true,
+        .supports_parameter_groups = true
     };
 
     constexpr OptimizerTraits line_search_traits(bool uses_curvature_products) {
@@ -200,7 +249,8 @@ namespace
             .requires_curvature_products = uses_curvature_products,
             .requires_smooth_regularizers = true,
             .supports_cautious_masking = true,
-            .batch_modes = {true, false, false}
+            .batch_modes = {true, false, false},
+            .supports_parameter_groups = true
         };
     }
 
@@ -218,12 +268,6 @@ namespace
         traits.supports_decoupled_weight_decay = true;
         traits.supports_weight_decay_schedule = true;
         return traits;
-    }
-
-    double scheduled_rate(const LearningRateSchedule& schedule, std::size_t index) {
-        const double rate = schedule(index);
-        detail::require_positive(rate, "Learning rate");
-        return rate;
     }
 
     double input_gradient_norm(const ProblemContext& context) {
@@ -245,23 +289,25 @@ namespace
         return scaled_gradient(source, -1.0);
     }
 
-    TrainingStepResult scheduled_update(const ProblemContext& context, const Values& direction,
-                                        double rate, std::optional<double> decay = {}, bool decay_biases = false) {
+    TrainingStepResult scheduled_update(const ProblemContext& context, const Values& direction) {
         Values candidate = context.point;
-        for (const auto& block : context.problem.layout()) {
-            const double coefficient = (block.kind == ParameterKind::Biases && !decay_biases)
-                ? 0.0 : decay.value_or(0.0);
+        const auto& layout = context.problem.layout();
+        double rate = 0;
+        for (std::size_t b = 0; b < layout.size(); ++b) {
+            const auto& block = layout[b];
+            if (!block.trainable) continue;
+            const auto& group = context.group_for(b);
+            rate = *group.current_step_size;
+            const double decay = (block.kind == ParameterKind::Biases && !group.decay_biases)
+                ? 0.0 : group.current_weight_decay.value_or(0.0);
             for (std::size_t i = block.offset; i < block.offset + block.size; ++i) {
                 double value = candidate[i] - rate * direction[i];
-                if (coefficient != 0.0) value -= rate * coefficient * value;
+                if (decay != 0.0) value -= rate * decay * value;
                 detail::require_finite<std::overflow_error>(value, "Updated parameter");
                 candidate[i] = value;
             }
         }
-        auto result = context.accept(std::move(candidate), rate);
-        result.record_schedule_value(schedules::learning_rate, rate);
-        result.effective_weight_decay = decay;
-        return result;
+        return context.accept(std::move(candidate), rate);
     }
 
     const char* sgd_name(MomentumMode mode) {
@@ -271,13 +317,6 @@ namespace
         case MomentumMode::Nesterov:  return "NesterovSGD";
         }
         throw std::invalid_argument("Unknown SGD momentum mode.");
-    }
-
-    void validate_momentum(double momentum, MomentumMode mode) {
-        if (!(momentum >= 0.0 && momentum < 1.0))
-            throw std::invalid_argument("Momentum must be in [0, 1).");
-        if (mode == MomentumMode::Nesterov && momentum == 0.0)
-            throw std::invalid_argument("Nesterov momentum requires a positive momentum coefficient.");
     }
 
     class SGDOptimizer final : public Optimizer {
@@ -295,31 +334,26 @@ namespace
         }
 
         TrainingStepResult step_problem(ProblemContext& context) override {
-            const auto index = properties().completed_steps;
-            const double rate = scheduled_rate(options_.learning_rate_schedule, index);
             const auto& gradient = context.current_gradient;
-            Values next_velocity;
+            Values next_velocity = velocity_;
             Values direction = gradient;
-            std::optional<double> used_momentum;
             if (options_.momentum_mode != MomentumMode::None) {
-                double momentum = options_.momentum;
-                if (options_.momentum_schedule) {
-                    momentum = options_.momentum_schedule(index);
-                    validate_momentum(momentum, options_.momentum_mode);
-                }
-                used_momentum = momentum;
-                next_velocity = scaled_gradient(velocity_, momentum);
-                const double gradient_weight = index == 0 ? 1.0 : 1.0 - options_.dampening;
-                add_scaled(next_velocity, gradient, gradient_weight);
-                if (options_.momentum_mode == MomentumMode::Nesterov) {
-                    add_scaled(direction, next_velocity, momentum);
-                } else {
-                    direction = next_velocity;
+                const auto& layout = context.problem.layout();
+                for (std::size_t b = 0; b < layout.size(); ++b) {
+                    const auto& block = layout[b];
+                    if (!block.trainable) continue;
+                    const double momentum = *context.group_for(b).current_momentum;
+                    const double weight = context.active_steps[b] == 0 ? 1.0 : 1.0 - options_.dampening;
+                    for (std::size_t i = block.offset; i < block.offset + block.size; ++i) {
+                        next_velocity[i] = momentum * velocity_[i] + weight * gradient[i];
+                        detail::require_finite<std::overflow_error>(next_velocity[i], "Velocity");
+                        direction[i] = options_.momentum_mode == MomentumMode::Nesterov
+                            ? gradient[i] + momentum * next_velocity[i] : next_velocity[i];
+                    }
                 }
             }
             mask_direction(direction, context);
-            auto result = scheduled_update(context, direction, rate);
-            result.effective_momentum = used_momentum;
+            auto result = scheduled_update(context, direction);
             velocity_ = std::move(next_velocity);
             return result;
         }
@@ -330,6 +364,10 @@ namespace
                 query.match(schedules::momentum, options_.momentum_schedule);
         }
 
+        GroupDefaults group_defaults() const noexcept override {
+            return {options_.momentum_mode, options_.momentum};
+        }
+
         SGDOptions options_;
         Values velocity_;
     };
@@ -337,10 +375,16 @@ namespace
     // Construct a direction from each gradient coordinate and its corresponding
     // state entries. State belongs to the pending update until acceptance.
     template<class Transform, class... States>
-    Values adaptive_direction(const Values& gradient, Transform transform, States&... states) {
-        Values direction(gradient.size());
-        for (std::size_t i = 0; i < gradient.size(); ++i)
-            direction[i] = transform(gradient[i], states[i]...);
+    Values adaptive_direction(const ProblemContext& context, Transform transform, States&... states) {
+        Values direction(context.point.size());
+        const auto& layout = context.problem.layout();
+        for (std::size_t b = 0; b < layout.size(); ++b) {
+            const auto& block = layout[b];
+            if (!block.trainable) continue;
+            const auto coordinate = transform(context.active_steps[b] + 1);
+            for (std::size_t i = block.offset; i < block.offset + block.size; ++i)
+                direction[i] = coordinate(context.current_gradient[i], states[i]...);
+        }
         return direction;
     }
 
@@ -361,16 +405,17 @@ namespace
         }
 
         TrainingStepResult step_problem(ProblemContext& context) override {
-            const double rate = scheduled_rate(schedule_, properties().completed_steps);
             auto next = squared_gradient_;
-            auto direction = adaptive_direction(context.current_gradient, [&](double g, double& accumulator) {
-                const double square = g * g;
-                accumulator = decay_ ? *decay_ * accumulator + (1.0 - *decay_) * square : accumulator + square;
-                detail::require_finite<std::overflow_error>(accumulator, "Squared-gradient accumulator");
-                return g / (std::sqrt(accumulator) + epsilon_);
+            auto direction = adaptive_direction(context, [this](std::size_t) {
+                return [this](double g, double& accumulator) {
+                    const double square = g * g;
+                    accumulator = decay_ ? *decay_ * accumulator + (1.0 - *decay_) * square : accumulator + square;
+                    detail::require_finite<std::overflow_error>(accumulator, "Squared-gradient accumulator");
+                    return g / (std::sqrt(accumulator) + epsilon_);
+                };
             }, next);
             mask_direction(direction, context);
-            auto result = scheduled_update(context, direction, rate);
+            auto result = scheduled_update(context, direction);
             squared_gradient_ = std::move(next);
             return result;
         }
@@ -407,26 +452,21 @@ namespace
         }
 
         TrainingStepResult step_problem(ProblemContext& context) override {
-            const auto index = properties().completed_steps;
-            const double rate = scheduled_rate(options_.learning_rate_schedule, index);
-            auto decay = weight_decay_;
-            if (weight_decay_schedule_) {
-                decay = weight_decay_schedule_(index);
-                detail::require_nonnegative(*decay, "Weight decay");
-            }
-            const double correction1 = 1.0 - std::pow(options_.beta1, index + 1);
-            const double correction2 = 1.0 - std::pow(options_.beta2, index + 1);
             auto next_first = first_moment_;
             auto next_second = second_moment_;
-            auto direction = adaptive_direction(context.current_gradient, [&](double g, double& first, double& second) {
-                first = options_.beta1 * first + (1.0 - options_.beta1) * g;
-                second = options_.beta2 * second + (1.0 - options_.beta2) * (g * g);
-                detail::require_finite(first, "First moment");
-                detail::require_finite(second, "Second moment");
-                return (first / correction1) / (std::sqrt(second / correction2) + options_.epsilon);
+            auto direction = adaptive_direction(context, [this](std::size_t age) {
+                const double correction1 = 1.0 - std::pow(options_.beta1, age);
+                const double correction2 = 1.0 - std::pow(options_.beta2, age);
+                return [this, correction1, correction2](double g, double& first, double& second) {
+                    first = options_.beta1 * first + (1.0 - options_.beta1) * g;
+                    second = options_.beta2 * second + (1.0 - options_.beta2) * (g * g);
+                    detail::require_finite(first, "First moment");
+                    detail::require_finite(second, "Second moment");
+                    return (first / correction1) / (std::sqrt(second / correction2) + options_.epsilon);
+                };
             }, next_first, next_second);
             mask_direction(direction, context);
-            auto result = scheduled_update(context, direction, rate, decay, decay_biases_);
+            auto result = scheduled_update(context, direction);
             first_moment_ = std::move(next_first);
             second_moment_ = std::move(next_second);
             return result;
@@ -442,6 +482,10 @@ namespace
         void query_schedules(ScheduleQuery& query) const noexcept override {
             query.match(schedules::learning_rate, options_.learning_rate_schedule);
             query.match(schedules::weight_decay, weight_decay_schedule_);
+        }
+
+        GroupDefaults group_defaults() const noexcept override {
+            return {.weight_decay = weight_decay_, .decay_biases = decay_biases_};
         }
 
         AdamOptions options_;
@@ -537,7 +581,7 @@ namespace
                 return result;
             }
 
-            context.problem.parameters().unflatten(result.line_search.selected_point);
+            detail::commit_candidate(context, result.line_search.selected_point);
             result.updated = true;
             result.new_loss = result.line_search.selected_loss;
             result.effective_step_size = result.line_search.step_size;
@@ -572,11 +616,13 @@ namespace
                 return result;
             }
 
-            Values direction = make_lbfgs_direction(layout, context.current_gradient);
+            Values direction = context.mask_changed ? make_negative_gradient_direction(context.current_gradient)
+                                                    : make_lbfgs_direction(layout, context.current_gradient);
             const auto& derivative = context.objective_gradient();
             mask_direction(direction, context, DirectionConvention::Add);
-            bool restart = !detail::downhill(derivative, direction);
-            if (restart) {
+            bool restart = context.mask_changed;
+            if (!detail::downhill(derivative, direction)) {
+                restart = true;
                 direction = make_negative_gradient_direction(context.current_gradient);
                 mask_direction(direction, context, DirectionConvention::Add);
                 if (!detail::downhill(derivative, direction)) return result;
@@ -617,7 +663,7 @@ namespace
                     history_.reserve(history_.size() + 1);
             }
 
-            context.problem.parameters().unflatten(result.line_search.selected_point);
+            detail::commit_candidate(context, result.line_search.selected_point);
             // No allocation or user callback after the accepted point changes.
             if (restart) history_.clear();
             if (next) {
@@ -728,7 +774,7 @@ namespace
 OptimizerSpec make_sgd(SGDOptions options) {
     const char* name = sgd_name(options.momentum_mode);
     require_schedule(options.learning_rate_schedule);
-    if (!options.momentum_schedule) validate_momentum(options.momentum, options.momentum_mode);
+    if (!options.momentum_schedule) detail::validate_momentum(options.momentum, options.momentum_mode);
     detail::require_closed_unit_interval(options.dampening, "Dampening");
     if (options.momentum_mode != MomentumMode::Classical && options.dampening != 0.0) {
         throw std::invalid_argument("Nonzero dampening requires classical momentum.");

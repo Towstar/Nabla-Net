@@ -57,4 +57,8 @@ void apply_cautious_mask(const ParameterDirection& direction, const ConstParamet
                         double epsilon = 1.0,
                         DirectionConvention convention = DirectionConvention::Subtract);
 
+void apply_cautious_mask(const ParameterDirection& direction, const ParameterGradients& gradient,
+                        double epsilon = 1.0,
+                        DirectionConvention convention = DirectionConvention::Subtract);
+
 } // namespace nablanet

@@ -406,8 +406,9 @@ LineSearchResult detail::search(const ProblemContext& context, const Values& dir
     double step = options.maximum_step;
     Values candidate(context.point.size());
     for (std::size_t trial = 0; trial < options.maximum_trials && step > 0; ++trial) {
-        for (std::size_t i = 0; i < candidate.size(); ++i)
-            candidate[i] = context.point[i] + step * direction[i];
+        for (const auto& block : problem.layout())
+            for (std::size_t i = block.offset; i < block.offset + block.size; ++i)
+                candidate[i] = block.trainable ? context.point[i] + step * direction[i] : context.point[i];
         require_finite<std::overflow_error>(candidate, "Trial point");
         const double loss = problem.value(candidate);
         auto gradient = problem.gradient(candidate);

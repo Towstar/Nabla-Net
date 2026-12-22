@@ -1,5 +1,6 @@
 #include "detail/gradient_transforms.hpp"
 #include "detail/validation.hpp"
+#include "detail/problem.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -175,16 +176,33 @@ void clip_gradients(NetworkGradients& gradient, const GradientClipping& clipping
     clip_norm(all, clipping.global.max_norm);
 }
 
-void clip_gradients(const ParameterGradients& gradient, const ClipLimits& limits) {
-    check_limits(limits);
-    Blocks blocks;
-    blocks.reserve(gradient.size());
+void detail::clip_groups(const ParameterGradients& gradient, std::span<const ParameterGroup> groups,
+                         const ClipLimits& global) {
+    check_limits(global);
+    Blocks all;
+    all.reserve(gradient.size());
     for (const auto& block : gradient) {
-        detail::require_finite(block.values(), "Gradient");
-        blocks.push_back(block.values());
+        require_finite(block.values(), "Gradient");
+        if (block.trainable()) all.push_back(block.values());
     }
-    clip_value(blocks, limits);
-    clip_norm(blocks, limits.max_norm);
+    std::vector<Blocks> selected(groups.size());
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto& group = groups[i];
+        if (!group.clipping.enabled()) continue;
+        check_limits(group.clipping);
+        for (auto index : group.indices())
+            if (gradient[index].trainable()) selected[i].push_back(gradient[index].values());
+    }
+    clip_value(all, global);
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        clip_value(selected[i], groups[i].clipping);
+        clip_norm(selected[i], groups[i].clipping.max_norm);
+    }
+    clip_norm(all, global.max_norm);
+}
+
+void clip_gradients(const ParameterGradients& gradient, const ClipLimits& limits) {
+    detail::clip_groups(gradient, {}, limits);
 }
 
 namespace {
@@ -228,15 +246,20 @@ void apply_cautious_mask(NetworkGradients& direction, const NetworkGradients& gr
     mask_coordinates(visit, epsilon, convention);
 }
 
-void apply_cautious_mask(const ParameterDirection& direction, const ConstParameters& gradient,
-                         double epsilon, DirectionConvention convention) {
+namespace {
+template<class T>
+void mask_blocks(const ParameterDirection& direction, const BasicParameters<T>& gradient,
+                 double epsilon, DirectionConvention convention) {
     direction.layout().require_compatible(gradient.layout());
     for (std::size_t b = 0; b < direction.size(); ++b) {
+        if (direction[b].trainable() != gradient[b].trainable())
+            throw std::invalid_argument("Cautious masking requires the same trainable coordinates.");
         detail::require_finite(direction[b].values(), "Direction");
         detail::require_finite(gradient[b].values(), "Gradient");
     }
     const auto visit = [&](const auto& coordinate) {
         for (std::size_t b = 0; b < direction.size(); ++b) {
+            if (!direction[b].trainable()) continue;
             auto d = direction[b].values();
             auto g = gradient[b].values();
             for (std::size_t i = 0; i < d.size(); ++i)
@@ -244,6 +267,20 @@ void apply_cautious_mask(const ParameterDirection& direction, const ConstParamet
         }
     };
     mask_coordinates(visit, epsilon, convention);
+    for (const auto& block : direction)
+        if (!block.trainable()) std::fill(block.values().begin(), block.values().end(), 0.0);
+}
+
+} // namespace
+
+void apply_cautious_mask(const ParameterDirection& direction, const ConstParameters& gradient,
+                         double epsilon, DirectionConvention convention) {
+    mask_blocks(direction, gradient, epsilon, convention);
+}
+
+void apply_cautious_mask(const ParameterDirection& direction, const ParameterGradients& gradient,
+                         double epsilon, DirectionConvention convention) {
+    mask_blocks(direction, gradient, epsilon, convention);
 }
 
 } // namespace nablanet

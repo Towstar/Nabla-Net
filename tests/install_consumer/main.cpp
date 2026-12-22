@@ -36,6 +36,14 @@ int main()
         [](const auto& x) { return nablanet::Values{2*x[0]}; }
     });
     if (nablanet::minimize(problem, nablanet::make_lbfgs(), {.max_iterations = 1}).final_loss != 0) return 1;
+    problem.add_group("all", nablanet::ParameterKind::Other).learning_rate = 0.1;
+    auto grouped = nablanet::make_sgd().make();
+    grouped->initialize(problem);
+    problem.freeze_group("all");
+    if (grouped->advance(problem).updated) return 1;
+    problem.unfreeze_group("all");
+    if (!grouped->advance(problem).updated || grouped->properties().group("all").current_step_size != 0.1 ||
+        grouped->schedule("all", nablanet::schedules::learning_rate)) return 1;
     const auto l2 = nablanet::make_lp_norm(2.0);
     const auto sgd = nablanet::make_sgd();
     const auto* options = sgd.configuration<nablanet::SGDOptions>();

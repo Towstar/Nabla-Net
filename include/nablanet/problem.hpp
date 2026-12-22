@@ -1,6 +1,6 @@
 #pragma once
 
-#include "parameters.hpp"
+#include "groups.hpp"
 #include "objective_functions.hpp"
 
 namespace nablanet {
@@ -14,6 +14,8 @@ struct DifferentiableObjective {
     bool supports_reevaluation{true};
     bool smooth_regularizers{true};
     std::function<void(Values&, double)> proximal_update{};
+    // Opt in only for coordinatewise operators, e.g. soft thresholding.
+    bool separable_proximal{};
 };
 
 struct ProblemCapabilities {
@@ -27,21 +29,18 @@ struct ProblemCapabilities {
 };
 
 /// Owns callbacks and views. The model or flat buffer remains caller-owned.
-class OptimizationProblem {
+class OptimizationProblem : public ParameterGroups {
 public:
-    OptimizationProblem(Parameters parameters, DifferentiableObjective objective);
-    Parameters& parameters() noexcept { return parameters_; }
-    const Parameters& parameters() const noexcept { return parameters_; }
-    const ParameterLayout& layout() const noexcept { return parameters_.layout(); }
+    OptimizationProblem(ParameterGroups parameters, DifferentiableObjective objective);
     ProblemCapabilities capabilities() const noexcept;
 
     double value(const Values& point) const;
     Values gradient(const Values& point) const;
     Values hessian_vector_product(const Values& point, const Values& tangent) const;
     void apply_proximal(Values& candidate, double rate) const;
+    bool separable_proximal() const noexcept { return objective_.separable_proximal; }
 
 private:
-    Parameters parameters_;
     DifferentiableObjective objective_;
 };
 
@@ -58,14 +57,13 @@ OptimizationProblem make_problem(Model& model, DifferentiableObjective objective
 }
 
 /// Borrows the MLP and dataset. Owns its objective configuration.
-class TrainingProblem {
+class TrainingProblem : public ParameterGroups {
 public:
     TrainingProblem(MLP& model, const Dataset& data, ObjectiveConfig objective);
+    TrainingProblem(MLP&, const Dataset&&, ObjectiveConfig) = delete;
     MLP& model() const noexcept { return model_; }
     const Dataset& dataset() const noexcept { return data_; }
     const ObjectiveConfig& objective() const noexcept { return objective_; }
-    Parameters& parameters() noexcept { return parameters_; }
-    const Parameters& parameters() const noexcept { return parameters_; }
 
     /// Manual optimization over the entire dataset. Keep the dataset and model alive.
     OptimizationProblem full_batch(BatchExecutionOptions execution = {}) const;
@@ -74,7 +72,6 @@ private:
     MLP& model_;
     const Dataset& data_;
     ObjectiveConfig objective_;
-    Parameters parameters_;
 };
 
 TrainingProblem make_problem(MLP& model, const Dataset& data, ObjectiveConfig objective);

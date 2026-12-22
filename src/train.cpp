@@ -51,7 +51,7 @@ TrainingStepResult legacy_step(Optimizer& optimizer, TrainingProblem& training,
     }
     auto updated = parameters_of(model);
     attempt.problem.layout().require_compatible(updated.layout());
-    attempt.problem.parameters().unflatten(updated.flatten());
+    detail::commit_candidate(attempt, updated.flatten());
     return result;
 }
 
@@ -67,7 +67,8 @@ double maximum_change(const Values& before, const Parameters& after) {
 TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* training,
                                 Optimizer& optimizer, const TrainingConfig& config,
                                 TrainingReport& report) {
-    const bool clipping = config.gradient_clipping.enabled();
+    const auto groups = optimizer.group_configurations();
+    const bool clipping = config.gradient_clipping.enabled() || detail::group_clipping(groups);
     const auto size = training ? training->dataset().size() : 1;
     const auto batch_size = get_effective_batch_size(config, size);
     std::mt19937 engine(config.shuffle_seed);
@@ -82,7 +83,7 @@ TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* trai
                 const auto& data = training->dataset();
                 if (config.shuffle) batch = make_batch(data, order, begin, end);
                 else batch.assign(data.begin() + begin, data.begin() + end);
-                subset = detail::batch_problem(training->parameters(), training->model(), batch,
+                subset = detail::batch_problem(*training, training->model(), batch,
                                                training->objective(), config.execution);
             }
             auto& problem = subset ? *subset : full;
@@ -91,7 +92,8 @@ TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* trai
             auto gradient = problem.gradient(point);
             const double norm = detail::gradient_norm(gradient, clipping);
             if (report.steps == 0) report.initial_loss = current_loss;
-            if (config.gradient_tolerance && norm <= *config.gradient_tolerance) {
+            if (problem.parameters().trainable_count() == 0 ||
+                (config.gradient_tolerance && norm <= *config.gradient_tolerance)) {
                 report.final_loss = current_loss;
                 report.final_gradient_norm = norm;
                 report.final_parameter_change = 0.0;
@@ -102,7 +104,7 @@ TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* trai
             if (clipping) {
                 raw = gradient;
                 if (config.gradient_clipping.groups.empty()) {
-                    clip_gradients(problem.parameters().bind(gradient), config.gradient_clipping.global);
+                    detail::clip_groups(problem.parameters().bind(gradient), groups, config.gradient_clipping.global);
                 } else {
                     auto structured = make_zero_gradients_like(training->model());
                     auto blocks = parameters_of(training->model(), structured);
@@ -146,6 +148,11 @@ TrainingReport run(OptimizationProblem& full, TrainingProblem* training, Optimiz
                    const TrainingConfig& config, const OptimizerSpec* spec = nullptr) {
     validate_training_config(config);
     if (training) detail::validate_clipping(config.gradient_clipping, training->model().layers.size());
+    if (!config.gradient_clipping.groups.empty() &&
+        std::any_of(full.groups().begin(), full.groups().end(), [](const auto& group) {
+            return group.clipping.enabled();
+        }))
+        throw std::invalid_argument("Use named or layer-based clipping groups in a run, not both.");
     if (spec) {
         validate_batch_mode(config, spec->traits, spec->requirement);
         detail::validate_problem(full, spec->traits, spec->supports_proximal, spec->requirement);
@@ -156,6 +163,8 @@ TrainingReport run(OptimizationProblem& full, TrainingProblem* training, Optimiz
     } else {
         if (!training || !spec)
             throw std::invalid_argument("An MLP-only optimizer requires train() with its specification.");
+        if (!full.groups().empty() || full.parameters().frozen_count())
+            throw std::invalid_argument("MLP-only optimizer hooks cannot apply group options or freezing.");
         optimizer.reset(training->model());
     }
 

@@ -43,6 +43,9 @@ struct OptimizerProperties {
     std::optional<double> current_momentum{};
     std::optional<double> current_weight_decay{};
     detail::AdditionalScheduleValues additional_schedule_values{};
+    std::vector<GroupProperties> group_values{};
+    std::span<const GroupProperties> groups() const noexcept { return group_values; }
+    const GroupProperties& group(std::string_view name) const;
 
     /// Borrow a reported value from this snapshot. Missing values return nullptr.
     template<class Tag, class Signature>
@@ -106,6 +109,7 @@ struct OptimizerTraits {
     BatchModeSupport batch_modes{};
     bool supports_momentum_schedule{};
     bool supports_weight_decay_schedule{};
+    bool supports_parameter_groups{};
 
     bool requires_objective_reevaluation() const noexcept {
         return objective_reevaluation != ObjectiveReevaluation::None;
@@ -128,12 +132,25 @@ struct ProblemContext {
     std::optional<std::size_t> batch_size{};
     const MLP* report_model{};
 
+    // Filled by the optimizer for one attempt. Indices follow layout order.
+    std::span<const GroupProperties> groups{};
+    std::span<const std::size_t> membership{};
+    std::span<const std::size_t> active_steps{};
+    bool mask_changed{};
+
+    const GroupProperties& group_for(std::size_t block) const {
+        if (block >= membership.size()) throw std::out_of_range("No such parameter block.");
+        return groups[membership[block]];
+    }
+
     const Values& objective_gradient() const noexcept {
         return unclipped_gradient ? *unclipped_gradient : current_gradient;
     }
     /// Evaluate before committing the candidate. Publish private buffers only after success.
     TrainingStepResult accept(Values candidate, double step_size) const;
 };
+
+enum class MomentumMode { None, Classical, Nesterov };
 
 class Optimizer;
 
@@ -198,6 +215,28 @@ public:
     TrainingStepResult advance(OptimizationProblem& problem, const ClipLimits& clipping = {});
     TrainingStepResult apply(ProblemContext& context);
 
+    /// Configuration is snapshotted at initialization. Group callback pointers
+    /// remain valid until the next successful reset or initialization.
+    std::span<const ParameterGroup> group_configurations() const noexcept { return groups_; }
+    const ParameterGroup& group_configuration(std::string_view name) const;
+    template<class Tag, class Signature>
+    [[nodiscard]] const std::function<Signature>* schedule(
+            std::string_view name, ScheduleKey<Tag, Signature> key) const {
+        const auto& group = group_configuration(name);
+        if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::LearningRateTag>>) {
+            if (group.learning_rate) return nullptr;
+            if (group.learning_rate_schedule) return &group.learning_rate_schedule;
+        } else if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::MomentumTag>>) {
+            if (group.momentum) return nullptr;
+            if (group.momentum_schedule) return &group.momentum_schedule;
+        } else if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::WeightDecayTag>>) {
+            if (group.weight_decay) return nullptr;
+            if (group.weight_decay_schedule) return &group.weight_decay_schedule;
+            if (bias_only(group) && !group_defaults().decay_biases) return nullptr;
+        }
+        return schedule(key);
+    }
+
     /// Borrows the live callback without evaluating it. A missing or inactive
     /// schedule returns nullptr. Built-in references remain valid across reset.
     template<class Tag, class Signature>
@@ -214,6 +253,14 @@ protected:
         : traits_(traits), requirement_(requirement), proximal_(supports_proximal) {}
 
     /// General subclasses pass traits to the constructor and override these hooks.
+    struct GroupDefaults {
+        MomentumMode mode{MomentumMode::None};
+        double momentum{};
+        std::optional<double> weight_decay{};
+        bool decay_biases{};
+    };
+    virtual GroupDefaults group_defaults() const noexcept { return {}; }
+
     /// Stateless legacy MLP calls may step before an explicit reset.
     virtual bool requires_buffers() const noexcept { return false; }
     virtual void reset_problem(const ParameterLayout&) {}
@@ -238,6 +285,9 @@ protected:
 private:
     friend class detail::OptimizerCalls;
     friend struct detail::CautiousFactory;
+    void configure(ParameterLayout layout, const std::deque<ParameterGroup>& groups);
+    bool bias_only(const ParameterGroup& group) const;
+    TrainingStepResult grouped_step(ProblemContext& context);
     TrainingStepResult perform(ProblemContext& context);
     void clear_observations();
     void publish(const TrainingStepResult& result, std::optional<BatchMode> mode,
@@ -246,6 +296,10 @@ private:
     OptimizerRequirement requirement_{OptimizerRequirement::MiniBatchCompatible};
     bool proximal_{};
     std::optional<ParameterLayout> layout_;
+    std::vector<ParameterGroup> groups_;
+    std::vector<std::size_t> membership_;
+    std::vector<std::size_t> active_steps_;
+    std::vector<bool> last_trainable_;
     OptimizerProperties properties_{};
 };
 
@@ -318,8 +372,6 @@ struct OptimizerSpec {
 
 /// Returns a copy with cautious masking enabled. The original spec is unaffected.
 OptimizerSpec with_cautious(OptimizerSpec optimizer, double epsilon = 1.0);
-
-enum class MomentumMode { None, Classical, Nesterov };
 
 /// With momentum, the first buffer is the full gradient. Subsequent buffers
 /// are momentum * previous + (1 - dampening) * gradient. Classical SGD uses

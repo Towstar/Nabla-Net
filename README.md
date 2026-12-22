@@ -431,6 +431,112 @@ size and leaves the learning-rate key empty. Typed lookups return `nullptr`
 for an absent key. A pointer borrows from its properties snapshot. Copy the
 properties to keep that snapshot across later updates or reset.
 
+## Freezing and parameter groups
+
+The [group example](examples/groups.cpp) fits the last layer of an MLP.
+The same operations work on a named mathematical problem.
+
+```cpp
+using namespace nablanet;
+auto problem = make_problem(model, dataset, objective);
+problem.add_group_if("features", [](const ParameterInfo& p) { return p.layer == 0; });
+problem.freeze_group("features");
+auto& head = problem.add_group("head", {"layers.1.weights"});
+head.learning_rate_schedule = [](std::size_t i) { return 0.01 / (1.0 + 0.01*i); };
+head.weight_decay = 0.005;
+head.clipping.max_norm = 1.0;
+auto& bias = problem.add_group("bias", {"layers.1.biases"});
+bias.learning_rate = 0.001;
+bias.weight_decay = 0.0;
+
+auto optimizer = with_cautious(make_adamw()).make();
+TrainingConfig config;
+config.max_epochs = 5;
+config.gradient_clipping.global.max_norm = 2.0;
+auto report = train(problem, *optimizer, config);
+const auto* callback = optimizer->schedule("head", schedules::learning_rate);
+const auto& used = optimizer->properties().group("head");
+auto rate = used.current_step_size;
+auto decay = used.current_weight_decay;
+```
+
+### Selection and configuration
+
+- Freeze a block with `problem.parameters().freeze("layers.0.weights")`
+  or pass a list of names. `unfreeze` accepts the same selections. The
+  counts `total_count()`, `trainable_count()` and `frozen_count()` measure
+  scalar coordinates. Freeze flags belong to the borrowed parameter
+  collection, shared by copies, bound buffers and the training problem's
+  full-batch view. A fresh `parameters_of(model)` starts fully trainable.
+- Use `add_group(name, {"x", "y"})`, `add_group(name, ParameterKind::Biases)`
+  or `add_group_if(name, predicate)`. Membership is resolved once in layout
+  order. Use `freeze_group(name)` and `unfreeze_group(name)` between manual
+  steps or runs. Invalid names, empty selections, repeated names or members
+  and overlapping groups are errors, even for frozen members. The reserved
+  name `default` covers unassigned blocks on the live optimizer.
+- `problem.group(name)` exposes editable options. Initialization snapshots
+  them into `optimizer->group_configuration(name)`. Reinitialize after
+  configuration changes. Trainability can change between steps without
+  reinitializing. Keep the same model and storage throughout a run.
+- A group inherits each omitted coefficient. A group constant replaces the
+  global callback for that quantity. Supplying both a constant and a schedule
+  in one group is an error. Explicit AdamW decay overrides the inherited bias
+  exemption for that group. A group containing only exempt trainable biases
+  uses zero inherited decay. Mixed groups report the coefficient and
+  `decay_biases` policy separately.
+
+| Method | Group learning rate | Group momentum | Group decay | Freeze and clip |
+| --- | --- | --- | --- | --- |
+| Plain SGD, AdaGrad, RMSProp, Adam | Yes | No | No | Yes |
+| Classical or Nesterov SGD | Yes | Yes | No | Yes |
+| AdamW and CAdamW | Yes | No | Yes | Yes |
+| L-BFGS and Newton-CG | Shared line search | No | No | Yes |
+
+Each supported coefficient accepts a constant or a schedule. Validation uses
+the same ranges as the optimizer defaults. Unsupported combinations fail
+before the first evaluation. A custom general optimizer must opt into
+`supports_parameter_groups` in its live and specification traits and implement
+the corresponding update semantics using `context.group_for(block)`.
+The MLP-only override interface rejects groups and freezing.
+
+### Execution and state
+
+1. Reduce the batch and include regularization once. The objective value still
+   includes the fixed coordinates. Project derivatives onto the trainable
+   coordinates before stopping, clipping or cautious masking. Curvature
+   products are restricted on both sides, giving `P H P v` for the diagonal
+   trainability projection `P`. No active parameters means no update.
+2. Apply global value clipping, group value and L2 limits, then global L2.
+   Named clipping and legacy layer-based clipping groups cannot both be active.
+   Accumulate before clipping. An accumulation or trial evaluation never
+   advances schedules. No separate microbatch accumulator is required by
+   this API.
+3. Evaluate each needed global schedule once and each active override once at
+   `completed_steps`, starting at zero. Fully frozen groups skip schedules.
+   Form directions and apply the cautious rule across trainable coordinates.
+   First-order buffers pause while frozen. Dampening and Adam bias correction
+   use each block's count of active updates. L-BFGS drops old secant pairs
+   on the first accepted update in a changed trainable subspace.
+4. Apply the step, decoupled decay and any proximal terms before publishing
+   the accepted state. Built-in L1 and elastic-net thresholding use each
+   block's rate. Frozen or unequal-rate proximal updates require a coordinatewise
+   operator explicitly marked `separable_proximal`. For distinct rates the
+   operator runs once per rate on separate copies of the same candidate.
+5. Accepted parameters, buffers, coefficients and counts advance together.
+   Rejections and exceptions during a proposal preserve the previous accepted
+   state. Side effects in user callbacks cannot be rolled back. An observer
+   throwing after acceptance leaves that step committed.
+
+`optimizer->schedule(name, key)` borrows the actual override or inherited
+callable without invoking it. A constant or inactive option returns
+`nullptr`. Unknown names throw. Reacquire pointers after reset or initialization.
+`properties().groups()` and `properties().group(name)` report the last
+accepted values. They are empty before acceptance, and a fully frozen group
+has no effective coefficients. Copy properties to keep a snapshot. If active
+groups differ in a coefficient, its optimizer-wide optional is empty. This
+also applies to step-size history. Wolfe methods report their accepted
+multiplier without a learning-rate callback.
+
 ## Clipping and cautious updates
 
 Clipping bounds the batch gradient. Cautious masking acts later, on the
@@ -459,17 +565,17 @@ Each update uses this order.
 
 1. Accumulate the samples in the selected batch, average their data gradients,
    and add the objective's regularization gradient once. Gradient-tolerance
-   stopping uses the L2 norm at this point.
+   stopping uses the L2 norm of the trainable coordinates at this point.
 2. Clamp each coordinate to the global absolute-value limit. Within each group,
    apply its value limit, then rescale all its coordinates together to satisfy
-   its L2 bound. Apply the global L2 bound last, across every weight and bias.
+   its L2 bound. Apply the global L2 bound last, across trainable coordinates.
 3. The optimizer uses the transformed gradient to construct its direction,
    including any momentum, moments, preconditioning, or Newton-CG solve.
    If cautious mode is enabled, mask the direction before selecting or applying
    the step size. The optimizer commits its pending state on an accepted update.
 4. Apply the scaled direction. AdamW applies decoupled decay to the resulting
-   weights and, if configured, biases. The trainer then applies any proximal
-   regularizer once using the accepted step size and records the resulting loss.
+   weights and, if configured, biases. Proximal regularizers then use the
+   applicable step sizes and the trainer records the resulting loss.
 
 A group can combine weight and bias blocks from several zero-indexed layers.
 Blocks must be disjoint. Unlisted blocks receive the global limits. An omitted
@@ -480,10 +586,10 @@ finite and nonnegative. For a manually accumulated gradient, call
 The cautious rule keeps coordinates where a proposed move strictly descends
 along the current gradient coordinate. For a direction subtracted from the
 parameters, the signs must agree. A zero gradient or direction is inactive.
-Survivors are multiplied by `N / (active + epsilon)`, counting all weights
-and biases together. The positive `epsilon` defaults to `1.0`. This scales
+Survivors are multiplied by `N / (active + epsilon)`, counting all trainable
+coordinates together. The positive `epsilon` defaults to `1.0`. This scales
 even a fully active direction by `N / (N + epsilon)`. With zero survivors,
-the direction is zero. Momentum and moments still use every clipped gradient
+the direction is zero. Momentum and moments still use every clipped trainable
 coordinate. Decay and proximal terms can still move a masked coordinate.
 `make_cadamw()` retains its name, options, and behavior and uses this same rule.
 
@@ -505,8 +611,8 @@ A raw norm larger than a `double` can represent is reported as positive infinity
 | How many updates succeeded, and which sizes were used? | `instance->properties().completed_steps`, `report.step_sizes` |
 
 The step size is the last accepted scheduled rate or line-search multiplier.
-It is empty before the first update, after reset, and when the last accepted
-custom step supplied no size. Failed attempts preserve the previous accepted
+It is empty before the first update, after reset, when group rates differ,
+or when the last accepted custom step supplied no size. Failed attempts preserve the previous accepted
 state. Queries never call a schedule. The report keeps the latest properties
 even when `record_history` is off. With history enabled, it stores one optional
 size per accepted step.

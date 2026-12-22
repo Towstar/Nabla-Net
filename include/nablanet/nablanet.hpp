@@ -6,6 +6,7 @@
 // source-private implementation details.
 #include "execution.hpp"
 #include "gradient_transforms.hpp"
+#include "groups.hpp"
 #include "mlp.hpp"
 #include "norms.hpp"
 #include "objective_functions.hpp"

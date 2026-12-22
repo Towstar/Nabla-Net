@@ -135,6 +135,16 @@ void BasicParameters<T>::unflatten(std::span<const double> source) const require
     }
 }
 
+template<class T>
+void BasicParameters<T>::set_trainable(std::initializer_list<std::string_view> names, bool enabled) {
+    detail::require_nonempty(names.size(), "Parameter selection");
+    std::set<std::size_t> selected;
+    for (const auto name : names)
+        if (!selected.insert(layout_->index_of(name)).second)
+            throw std::invalid_argument("Repeated parameter in selection.");
+    for (const auto index : selected) set_trainable(index, enabled);
+}
+
 template class BasicParameters<double>;
 template class BasicParameters<const double>;
 

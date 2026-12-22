@@ -46,6 +46,7 @@ public:
     void require_compatible(const ParameterLayout& other) const;
 
 private:
+    template<class> friend class BasicParameters;
     std::vector<ParameterInfo> blocks_;
     std::size_t count_{};
 };
@@ -100,6 +101,8 @@ template<class T>
 class BasicParameters {
 public:
     BasicParameters(ParameterLayout layout, std::span<T> flat);
+    template<class Buffer> requires std::same_as<std::remove_cv_t<Buffer>, Values>
+    BasicParameters(ParameterLayout, Buffer&&) = delete; // Never borrow a temporary vector.
     BasicParameters(ParameterLayout layout, std::vector<std::span<T>> blocks);
     const ParameterLayout& layout() const noexcept { return *layout_; }
     std::size_t size() const noexcept { return layout_->size(); }
@@ -111,6 +114,15 @@ public:
     const BasicParameterView<T>& operator[](std::size_t index) const { return views_.at(index); }
     const BasicParameterView<T>& operator[](std::string_view name) const {
         return views_[layout_->index_of(name)];
+    }
+
+    void freeze(std::string_view name) requires (!std::is_const_v<T>) { freeze({name}); }
+    void unfreeze(std::string_view name) requires (!std::is_const_v<T>) { unfreeze({name}); }
+    void freeze(std::initializer_list<std::string_view> names) requires (!std::is_const_v<T>) {
+        set_trainable(names, false);
+    }
+    void unfreeze(std::initializer_list<std::string_view> names) requires (!std::is_const_v<T>) {
+        set_trainable(names, true);
     }
 
     Values flatten() const;
@@ -125,6 +137,9 @@ public:
 private:
     template<class> friend class BasicParameters;
     BasicParameters(std::shared_ptr<ParameterLayout> layout, std::span<T> flat);
+    friend class ParameterGroups;
+    void set_trainable(std::initializer_list<std::string_view> names, bool enabled);
+    void set_trainable(std::size_t index, bool enabled) { layout_->blocks_.at(index).trainable = enabled; }
     void append(std::span<T> block);
     std::shared_ptr<ParameterLayout> layout_;
     std::vector<BasicParameterView<T>> views_;

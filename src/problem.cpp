@@ -8,16 +8,16 @@
 
 namespace nablanet {
 
-OptimizationProblem::OptimizationProblem(Parameters parameters, DifferentiableObjective objective)
-    : parameters_(std::move(parameters)), objective_(std::move(objective)) {
+OptimizationProblem::OptimizationProblem(ParameterGroups parameters, DifferentiableObjective objective)
+    : ParameterGroups(std::move(parameters)), objective_(std::move(objective)) {
     if (!objective_.value || !objective_.gradient)
         throw std::invalid_argument("A differentiable objective needs value and gradient callbacks.");
-    for (const auto& block : parameters_) detail::require_finite(block.values(), block.name());
+    for (const auto& block : this->parameters()) detail::require_finite(block.values(), block.name());
 }
 
 ProblemCapabilities OptimizationProblem::capabilities() const noexcept {
     const bool matrix = std::any_of(layout().begin(), layout().end(),
-        [](const ParameterInfo& block) { return block.shape.size() == 2; });
+        [](const ParameterInfo& block) { return block.trainable && block.shape.size() == 2; });
     return {bool(objective_.gradient), bool(objective_.hessian_vector_product),
             objective_.deterministic, objective_.supports_reevaluation,
             objective_.smooth_regularizers, bool(objective_.proximal_update), matrix};
@@ -34,6 +34,7 @@ Values OptimizationProblem::gradient(const Values& point) const {
     detail::require_vector(point, layout().total_count(), "Objective point");
     auto result = objective_.gradient(point);
     detail::require_vector(result, point.size(), "Objective gradient");
+    detail::project(layout(), result);
     return result;
 }
 
@@ -42,8 +43,14 @@ Values OptimizationProblem::hessian_vector_product(const Values& point, const Va
         throw std::invalid_argument("Objective has no Hessian-vector product.");
     detail::require_vector(point, layout().total_count(), "Objective point");
     detail::require_vector(tangent, point.size(), "Parameter tangent");
-    auto product = objective_.hessian_vector_product(point, tangent);
+    Values projected;
+    if (layout().frozen_count()) {
+        projected = tangent;
+        detail::project(layout(), projected);
+    }
+    auto product = objective_.hessian_vector_product(point, projected.empty() ? tangent : projected);
     detail::require_vector(product, point.size(), "Hessian-vector product");
+    detail::project(layout(), product);
     return product;
 }
 
@@ -64,9 +71,20 @@ OptimizationProblem make_problem(Parameters parameters, DifferentiableObjective 
     return {std::move(parameters), std::move(objective)};
 }
 
+void detail::commit_candidate(const ProblemContext& context, const Values& candidate) {
+    // A finite trial can still have an unrepresentable displacement. The
+    // training report must be able to measure it before any state is published.
+    require_size(candidate.size(), context.point.size(), "Candidate");
+    for (std::size_t i = 0; i < candidate.size(); ++i)
+        require_finite<std::overflow_error>(candidate[i] - context.point[i], "Parameter change");
+    context.problem.parameters().unflatten(candidate);
+}
+
 void detail::validate_problem(const OptimizationProblem& problem, const OptimizerTraits& traits,
                               bool supports_proximal, OptimizerRequirement requirement) {
     const auto caps = problem.capabilities();
+    if ((!problem.groups().empty() || problem.parameters().frozen_count()) && !traits.supports_parameter_groups)
+        throw std::invalid_argument("Optimizer does not support parameter groups or freezing.");
     if (traits.requires_gradients && !caps.gradients)
         throw std::invalid_argument("Optimizer requires gradients.");
     if (traits.requires_curvature_products && !caps.curvature_products)
@@ -80,6 +98,8 @@ void detail::validate_problem(const OptimizationProblem& problem, const Optimize
         throw std::invalid_argument("Optimizer requires a deterministic objective.");
     if (traits.requires_smooth_regularizers && !caps.smooth_regularizers)
         throw std::invalid_argument("Optimizer requires smooth regularizers.");
+    if (caps.proximal && problem.layout().frozen_count() && !problem.separable_proximal())
+        throw std::invalid_argument("Freezing requires a separable proximal operator.");
     if (caps.proximal && !supports_proximal)
         throw std::invalid_argument("Optimizer does not support proximal updates.");
 }
@@ -128,7 +148,7 @@ bool has_hvp(const MLP& model, const ObjectiveConfig& objective) {
 }
 } // namespace
 
-OptimizationProblem detail::batch_problem(const Parameters& parameters, const MLP& model,
+OptimizationProblem detail::batch_problem(const ParameterGroups& parameters, const MLP& model,
                                            const Dataset& batch, const ObjectiveConfig& objective,
                                            BatchExecutionOptions execution) {
     validate_execution_options(execution);
@@ -153,7 +173,9 @@ OptimizationProblem detail::batch_problem(const Parameters& parameters, const ML
                 current, eval->batch, v, eval->objective, eval->execution));
         };
     }
+    callbacks.separable_proximal = true;
     for (const auto& term : objective.regularizers) {
+        if (term.proximal && !term.separable_proximal) callbacks.separable_proximal = false;
         if (!term.smooth) callbacks.smooth_regularizers = false;
         if (term.proximal) {
             callbacks.proximal_update = [eval](Values& candidate, double rate) {
@@ -164,17 +186,17 @@ OptimizationProblem detail::batch_problem(const Parameters& parameters, const ML
             };
         }
     }
-    return make_problem(parameters, std::move(callbacks));
+    return OptimizationProblem(parameters, std::move(callbacks));
 }
 
 TrainingProblem::TrainingProblem(MLP& model, const Dataset& data, ObjectiveConfig objective)
-    : model_(model), data_(data), objective_(std::move(objective)), parameters_(parameters_of(model)) {
+    : ParameterGroups(parameters_of(model)), model_(model), data_(data), objective_(std::move(objective)) {
     detail::require_nonempty(data.size(), "Dataset");
     validate_objective_config(objective_);
 }
 
 OptimizationProblem TrainingProblem::full_batch(BatchExecutionOptions execution) const {
-    return detail::batch_problem(parameters_, model_, data_, objective_, execution);
+    return detail::batch_problem(*this, model_, data_, objective_, execution);
 }
 
 TrainingProblem make_problem(MLP& model, const Dataset& data, ObjectiveConfig objective) {

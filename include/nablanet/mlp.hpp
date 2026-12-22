@@ -411,6 +411,8 @@ struct RegularizationTerm {
     bool smooth{ true };
     bool includes_biases{ false };
 	double coefficient{ 0.0 };
+    // A coordinatewise proximal update can be restricted to a group.
+    bool separable_proximal{};
 };
 
 /// <summary>

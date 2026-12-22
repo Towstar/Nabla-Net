@@ -1382,6 +1382,7 @@ RegularizationTerm make_l1_regularization_Proximal(
         return l1_sum;
     };
     term.proximal = true;
+    term.separable_proximal = true;
     term.proximal_update = [scalar, include_biases](MLP &network, const double step_size)
     {
         validate_network(network);
@@ -1667,6 +1668,7 @@ RegularizationTerm make_elastic_net_regularization(
 
     if (use_proximal_l1) {
         term.proximal = true;
+        term.separable_proximal = true;
 
         term.proximal_update = [options](
             MLP& network,
