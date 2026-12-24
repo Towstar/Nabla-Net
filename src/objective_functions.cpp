@@ -1,7 +1,9 @@
 #include "detail/objective_functions.hpp"
 #include "detail/wolfe_analysis.hpp"
 #include "detail/execution.hpp"
+#include "detail/validation.hpp"
 
+#include <nablanet/parameters.hpp>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -18,6 +20,39 @@ explicit: logits/pre-activations for logit objectives, or activated outputs
 for objectives such as ordinary mean-squared error.
 */
 
+namespace {
+
+void validate_sample_shape(const Values& outputs, const Values& targets) {
+    detail::require_nonempty(outputs.size(), "Objective inputs");
+    detail::require_size(targets.size(), outputs.size(), "Targets");
+}
+
+void validate_real_sample(const Values& outputs, const Values& targets) {
+    validate_sample_shape(outputs, targets);
+    detail::require_finite(outputs, "Objective inputs");
+    detail::require_finite(targets, "Targets");
+}
+
+void validate_probability_sample(const Values& logits, const Values& targets) {
+    validate_sample_shape(logits, targets);
+    detail::require_finite(logits, "Objective inputs");
+    for (double target : targets) {
+        detail::require_closed_unit_interval(target, "Target");
+    }
+}
+
+void validate_signed_sample(const Values& logits, const Values& targets) {
+    validate_sample_shape(logits, targets);
+    detail::require_finite(logits, "Objective inputs");
+    for (double target : targets) {
+        if (target != -1.0 && target != 1.0) {
+            throw std::invalid_argument("Signed targets must be -1 or +1.");
+        }
+    }
+}
+
+} // namespace
+
 #pragma region Binary Cross-Entropy Objective
 /// <summary>
 /// Cost Function: Binary Cross-Entropy (BCE) from Logits, modified to be more numerically stable.
@@ -26,12 +61,8 @@ for objectives such as ordinary mean-squared error.
 /// <param name="target"></param>
 /// <returns></returns>
 double binary_cross_entropy_from_logit(double logit, double target) {
-    if (!std::isfinite(logit))
-        throw std::invalid_argument("Logit value must be finite.");
-    if (!std::isfinite(target))
-        throw std::invalid_argument("Target value must be finite.");
-    if (target < 0.0 || target > 1.0)
-        throw std::invalid_argument("Target value must be in the range [0, 1].");
+    detail::require_finite(logit, "Objective inputs");
+    detail::require_closed_unit_interval(target, "Target");
 
     return (std::max(logit, 0.0) - logit * target +
         std::log1p(std::exp(-std::abs(logit))));
@@ -43,19 +74,8 @@ ObjectiveFunctions make_binary_cross_entropy_objective() {
     objective.sample_loss = [](const Values& logit, const Values& target)
         {
             double average = 0.0;
-            if (logit.empty() || target.empty())
-                throw std::invalid_argument("Logit size and Target Size must be greater than zero.");
-            if (logit.size() != target.size())
-                throw std::invalid_argument("Logit Size Must be Same Size as Target Size");
-
+            validate_sample_shape(logit, target);
             for (std::size_t i = 0; i < logit.size(); i++) {
-                if (!std::isfinite(target[i]) ||
-                    target[i] < 0.0 ||
-                    target[i] > 1.0) {
-                    throw std::invalid_argument(
-                        "Targets must be finite and in the range [0,1]."
-                    );
-                }
                 double acx_term = (binary_cross_entropy_from_logit(logit[i], target[i])) / logit.size();
                 if (!std::isfinite(acx_term))
                     throw std::invalid_argument("Argument must be finite");
@@ -68,34 +88,12 @@ ObjectiveFunctions make_binary_cross_entropy_objective() {
         };
 
     objective.sample_loss_gradient = [](const Values& logits, const Values& targets) -> Values {
-        if (logits.empty() || targets.empty()) {
-            throw std::invalid_argument(
-                "Logits and targets must contain at least one value."
-            );
-        }
-
-        if (logits.size() != targets.size()) {
-            throw std::invalid_argument(
-                "Logits and targets must have matching sizes."
-            );
-        }
+        validate_probability_sample(logits, targets);
 
         Values gradient(logits.size(), 0.0);
         const double output_width = static_cast<double>(logits.size());
 
         for (std::size_t i = 0; i < logits.size(); ++i) {
-            if (!std::isfinite(logits[i])) {
-                throw std::invalid_argument("Logits must be finite.");
-            }
-
-            if (!std::isfinite(targets[i]) ||
-                targets[i] < 0.0 ||
-                targets[i] > 1.0) {
-                throw std::invalid_argument(
-                    "Targets must be finite and in the range [0,1]."
-                );
-            }
-
             gradient[i] =
                 (stable_sigmoid(logits[i]) - targets[i]) / output_width;
 
@@ -111,18 +109,8 @@ ObjectiveFunctions make_binary_cross_entropy_objective() {
     objective.sample_loss_hessian_vector_product =
         [](const Values &logits, const Values &targets, const Values &logits_tangent) -> Values
     {
-        if (logits.empty() || targets.empty() || logits_tangent.empty())
-        {
-            throw std::invalid_argument(
-                "Logits, targets, and logit tangents must contain at least one value.");
-        }
-
-        if (logits.size() != targets.size() ||
-            logits.size() != logits_tangent.size())
-        {
-            throw std::invalid_argument(
-                "Logits, targets, and logit tangents must have matching sizes.");
-        }
+        validate_probability_sample(logits, targets);
+        detail::require_vector(logits_tangent, logits.size(), "Objective input tangent");
 
         Values result(logits.size(), 0.0);
         const double output_width =
@@ -130,21 +118,6 @@ ObjectiveFunctions make_binary_cross_entropy_objective() {
 
         for (std::size_t i = 0; i < logits.size(); ++i)
         {
-            if (!std::isfinite(logits[i]) ||
-                !std::isfinite(logits_tangent[i]))
-            {
-                throw std::invalid_argument(
-                    "Logits and logit tangents must be finite.");
-            }
-
-            if (!std::isfinite(targets[i]) ||
-                targets[i] < 0.0 ||
-                targets[i] > 1.0)
-            {
-                throw std::invalid_argument(
-                    "Targets must be finite and in the range [0,1].");
-            }
-
             const double probability = stable_sigmoid(logits[i]);
 
             result[i] =
@@ -167,14 +140,8 @@ ObjectiveFunctions make_binary_cross_entropy_objective() {
 
 #pragma region Softmax Cross-Entropy Objective
 Values stable_softmax(const Values& logits) {
-    if (logits.empty()) {
-        throw std::invalid_argument("Logits vector must not be empty.");
-	}
-    for (const double logit : logits) {
-        if (!std::isfinite(logit)) {
-            throw std::invalid_argument("Logits must be finite.");
-        }
-	}
+    detail::require_nonempty(logits.size(), "Objective inputs");
+    detail::require_finite(logits, "Objective inputs");
     const double max_logit = *std::max_element(logits.begin(), logits.end());
 	double sum = 0.0;
     for (auto logit : logits) {
@@ -202,38 +169,8 @@ double cross_entropy_from_logits(
     const Values& targets
 )
 {
-    if (logits.empty() || targets.empty()) {
-        throw std::invalid_argument(
-            "Logits and targets must not be empty."
-        );
-    }
-
-    if (logits.size() != targets.size()) {
-        throw std::invalid_argument(
-            "Logits and targets must have the same size."
-        );
-    }
-
-    double target_sum = 0.0;
-
-    for (const double logit : logits) {
-        if (!std::isfinite(logit)) {
-            throw std::invalid_argument("Logits must be finite.");
-        }
-    }
-
-    for (const double target : targets) {
-        if (!std::isfinite(target) ||
-            target < 0.0 ||
-            target > 1.0) {
-            throw std::invalid_argument(
-                "Targets must be finite and in [0,1]."
-            );
-        }
-
-        target_sum += target;
-    }
-
+    validate_probability_sample(logits, targets);
+    const double target_sum = std::accumulate(targets.begin(), targets.end(), 0.0);
     constexpr double target_tolerance = 1e-12;
 
     if (!std::isfinite(target_sum) ||
@@ -285,32 +222,9 @@ ObjectiveFunctions make_softmax_cross_entropy_objective() {
 
     objective.sample_loss_gradient = [](const Values& logits, const Values& targets) -> Values {
         static_cast<void>(cross_entropy_from_logits(logits, targets));
-        if (logits.empty() || targets.empty()) {
-            throw std::invalid_argument(
-                "Logits and targets must contain at least one value."
-            );
-        }
-
-        if (logits.size() != targets.size()) {
-            throw std::invalid_argument(
-                "Logits and targets must have matching sizes."
-            );
-        }
-
         Values probabilities = stable_softmax(logits);
         Values gradient(logits.size(), 0.0);
-        double target_sum = 0.0;
-
         for (std::size_t i = 0; i < logits.size(); ++i) {
-            if (!std::isfinite(targets[i]) ||
-                targets[i] < 0.0 ||
-                targets[i] > 1.0) {
-                throw std::invalid_argument(
-                    "Targets must be finite and in [0,1]."
-                );
-            }
-
-            target_sum += targets[i];
             gradient[i] = probabilities[i] - targets[i];
 
             if (!std::isfinite(gradient[i])) {
@@ -318,14 +232,6 @@ ObjectiveFunctions make_softmax_cross_entropy_objective() {
                     "Softmax cross-entropy gradient is not finite."
                 );
             }
-        }
-
-        constexpr double target_tolerance = 1e-12;
-        if (!std::isfinite(target_sum) ||
-            std::abs(target_sum - 1.0) > target_tolerance) {
-            throw std::invalid_argument(
-                "Categorical targets must sum to 1."
-            );
         }
 
         return gradient;
@@ -338,22 +244,11 @@ ObjectiveFunctions make_softmax_cross_entropy_objective() {
     ) -> Values {
         static_cast<void>(cross_entropy_from_logits(logits, targets));
 
-        if (logits_tangent.size() != logits.size()) {
-            throw std::invalid_argument(
-                "Logits and logit tangents must have matching sizes."
-            );
-        }
-
+        detail::require_vector(logits_tangent, logits.size(), "Objective input tangent");
         const Values probabilities = stable_softmax(logits);
         double weighted_tangent = 0.0;
 
         for (std::size_t i = 0; i < logits_tangent.size(); ++i) {
-            if (!std::isfinite(logits_tangent[i])) {
-                throw std::invalid_argument(
-                    "Logit tangents must be finite."
-                );
-            }
-
             weighted_tangent += probabilities[i] * logits_tangent[i];
         }
 
@@ -383,29 +278,12 @@ ObjectiveFunctions make_softmax_cross_entropy_objective() {
 
 #pragma region Mean Squared Error Objective
 double mean_squared_error_from_logits(const Values& logits, const Values& targets) {
-    if (logits.empty()) {
-        throw std::invalid_argument("Logits vector must not be empty.");
-    }
-    for (const double logit : logits) {
-        if (!std::isfinite(logit)) {
-            throw std::invalid_argument("Logits must be finite.");
-        }
-    }
-
-    if (targets.size() != logits.size()) {
-        throw std::invalid_argument(
-            "Logits and targets must have the same size."
-        );
-	}
-
+    validate_real_sample(logits, targets);
     return std::inner_product(
         logits.begin(), logits.end(),
         targets.begin(), 0.0,
         std::plus<double>(),
         [](double logit, double target) {
-            if (!std::isfinite(target)) {
-                throw std::invalid_argument("Targets must be finite.");
-            }
             double diff = logit - target;
             return diff * diff;
         }
@@ -421,25 +299,10 @@ ObjectiveFunctions make_mean_squared_error_objective() {
         return mean_squared_error_from_logits(logits, targets);
         };
     objective.sample_loss_gradient = [](const Values& logits, const Values& targets) -> Values {
-        if (logits.empty() || targets.empty()) {
-            throw std::invalid_argument(
-                "Logits and targets must contain at least one value."
-            );
-        }
-        if (logits.size() != targets.size()) {
-            throw std::invalid_argument(
-                "Logits and targets must have matching sizes."
-            );
-        }
+        validate_real_sample(logits, targets);
         Values gradient(logits.size(), 0.0);
         const double output_width = static_cast<double>(logits.size());
         for (std::size_t i = 0; i < logits.size(); ++i) {
-            if (!std::isfinite(logits[i])) {
-                throw std::invalid_argument("Logits must be finite.");
-            }
-            if (!std::isfinite(targets[i])) {
-                throw std::invalid_argument("Targets must be finite.");
-            }
             gradient[i] = (2.0 * (logits[i] - targets[i])) / output_width;
             if (!std::isfinite(gradient[i])) {
                 throw std::runtime_error(
@@ -455,24 +318,13 @@ ObjectiveFunctions make_mean_squared_error_objective() {
         const Values& targets,
         const Values& output_tangent
     ) -> Values {
-        static_cast<void>(mean_squared_error_from_logits(outputs, targets));
-
-        if (output_tangent.size() != outputs.size()) {
-            throw std::invalid_argument(
-                "MSE outputs and output tangents must have matching sizes."
-            );
-        }
+        validate_real_sample(outputs, targets);
+        detail::require_vector(output_tangent, outputs.size(), "Objective input tangent");
 
         Values result(outputs.size(), 0.0);
         const double output_width = static_cast<double>(outputs.size());
 
         for (std::size_t i = 0; i < result.size(); ++i) {
-            if (!std::isfinite(output_tangent[i])) {
-                throw std::invalid_argument(
-                    "MSE output tangents must be finite."
-                );
-            }
-
             result[i] = 2.0 * output_tangent[i] / output_width;
 
             if (!std::isfinite(result[i])) {
@@ -491,23 +343,13 @@ ObjectiveFunctions make_mean_squared_error_objective() {
 
 #pragma region Exponential Objective
 double exponential_objective(const Values& logits, const Values& targets) {
-    if (logits.empty() || targets.empty())
-        throw std::invalid_argument("Logits and targets must contain at least one value.");
-    if (logits.size() != targets.size())
-        throw std::invalid_argument("Logits and targets must have matching sizes.");
+    validate_signed_sample(logits, targets);
 
     double sum = 0.0;
 
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const double logit_i = logits[i];
         const double target_i = targets[i];
-
-        if (!std::isfinite(logit_i))
-            throw std::invalid_argument("Logits must be finite.");
-        if (!std::isfinite(target_i))
-            throw std::invalid_argument("Targets must be finite.");
-        if (target_i != -1.0 && target_i != 1.0)
-            throw std::invalid_argument("Targets must be binary, i.e. {-1,1}.");
 
         const double loss_i = std::exp(-target_i * logit_i);
         if (!std::isfinite(loss_i))
@@ -529,10 +371,7 @@ ObjectiveFunctions make_exponential_objective() {
     };
 
     objective.sample_loss_gradient = [](const Values& logits, const Values& targets) -> Values {
-        if (logits.empty() || targets.empty())
-            throw std::invalid_argument("Logits and targets must contain at least one value.");
-        if (logits.size() != targets.size())
-            throw std::invalid_argument("Logits and targets must have matching sizes.");
+        validate_signed_sample(logits, targets);
 
         Values gradient(logits.size(), 0.0);
         const double output_width = static_cast<double>(logits.size());
@@ -540,13 +379,6 @@ ObjectiveFunctions make_exponential_objective() {
         for (std::size_t i = 0; i < logits.size(); ++i) {
             const double logit_i = logits[i];
             const double target_i = targets[i];
-
-            if (!std::isfinite(logit_i))
-                throw std::invalid_argument("Logits must be finite.");
-            if (!std::isfinite(target_i))
-                throw std::invalid_argument("Targets must be finite.");
-            if (target_i != -1.0 && target_i != 1.0)
-                throw std::invalid_argument("Targets must be binary, i.e. {-1,1}.");
 
             const double loss_i = std::exp(-target_i * logit_i);
             if (!std::isfinite(loss_i))
@@ -565,11 +397,8 @@ ObjectiveFunctions make_exponential_objective() {
         const Values& targets,
         const Values& logits_tangent
     ) -> Values {
-        if (logits.empty() || targets.empty() || logits_tangent.empty())
-            throw std::invalid_argument("Logits, targets, and logit tangents must contain at least one value.");
-        if (logits.size() != targets.size() ||
-            logits.size() != logits_tangent.size())
-            throw std::invalid_argument("Logits, targets, and logit tangents must have matching sizes.");
+        validate_signed_sample(logits, targets);
+        detail::require_vector(logits_tangent, logits.size(), "Objective input tangent");
 
         Values result(logits.size(), 0.0);
         const double output_width = static_cast<double>(logits.size());
@@ -578,13 +407,6 @@ ObjectiveFunctions make_exponential_objective() {
             const double logit_i = logits[i];
             const double target_i = targets[i];
             const double tangent_i = logits_tangent[i];
-
-            if (!std::isfinite(logit_i) || !std::isfinite(tangent_i))
-                throw std::invalid_argument("Logits and logit tangents must be finite.");
-            if (!std::isfinite(target_i))
-                throw std::invalid_argument("Targets must be finite.");
-            if (target_i != -1.0 && target_i != 1.0)
-                throw std::invalid_argument("Targets must be binary, i.e. {-1,1}.");
 
             const double loss_i = std::exp(-target_i * logit_i);
             if (!std::isfinite(loss_i))
@@ -608,23 +430,13 @@ ObjectiveFunctions make_exponential_objective() {
 #pragma region Hinge Objective
 
 double hinge_objective(const Values& logits, const Values& targets) {
-    if (logits.empty() || targets.empty())
-        throw std::invalid_argument("Logits and targets must contain at least one value.");
-    if (logits.size() != targets.size())
-        throw std::invalid_argument("Logits and targets must have matching sizes.");
+    validate_signed_sample(logits, targets);
 
     double sum = 0.0;
 
     for (std::size_t i = 0; i < logits.size(); ++i) {
         const double logit_i = logits[i];
         const double target_i = targets[i];
-
-        if (!std::isfinite(logit_i))
-            throw std::invalid_argument("Hinge-loss logits must be finite.");
-        if (!std::isfinite(target_i))
-            throw std::invalid_argument("Hinge-loss targets must be finite.");
-        if (target_i != -1.0 && target_i != 1.0)
-            throw std::invalid_argument("Hinge-loss targets must be binary, i.e. {-1,1}.");
 
         const double margin = target_i * logit_i;
         if (!std::isfinite(margin))
@@ -650,10 +462,7 @@ ObjectiveFunctions make_hinge_objective() {
     };
 
     objective.sample_loss_gradient = [](const Values& logits, const Values& targets) -> Values {
-        if (logits.empty() || targets.empty())
-            throw std::invalid_argument("Logits and targets must contain at least one value.");
-        if (logits.size() != targets.size())
-            throw std::invalid_argument("Logits and targets must have matching sizes.");
+        validate_signed_sample(logits, targets);
 
         Values gradient(logits.size(), 0.0);
         const double output_width = static_cast<double>(logits.size());
@@ -661,13 +470,6 @@ ObjectiveFunctions make_hinge_objective() {
         for (std::size_t i = 0; i < logits.size(); ++i) {
             const double logit_i = logits[i];
             const double target_i = targets[i];
-
-            if (!std::isfinite(logit_i))
-                throw std::invalid_argument("Hinge-loss logits must be finite.");
-            if (!std::isfinite(target_i))
-                throw std::invalid_argument("Hinge-loss targets must be finite.");
-            if (target_i != -1.0 && target_i != 1.0)
-                throw std::invalid_argument("Hinge-loss targets must be binary, i.e. {-1,1}.");
 
             const double margin = target_i * logit_i;
             if (!std::isfinite(margin))
@@ -733,42 +535,16 @@ double sample_cost(const MLP& network, const ForwardCache& cache, const Values& 
     validate_objective_functions(objective);
     validate_network(network);
 
-    if (cache.pre_activations.size() != network.layers.size()) {
-        throw std::invalid_argument("Forward cache pre-activation count does not match network layers.");
-    }
-    if (cache.activations.size() != network.layer_sizes.size()) {
-        throw std::invalid_argument("Forward cache activation count does not match network layers.");
-    }
+    detail::validate_forward_cache(network, cache);
+    detail::require_vector(target, network.layer_sizes.back(), "Targets");
 
-    const Values& output_logits = cache.pre_activations.back();
     const Values& objective_input = objective.input_domain ==
         ObjectiveInputDomain::PreActivation
         ? cache.pre_activations.back()
         : cache.activations.back();
 
-    if (output_logits.size() != network.layer_sizes.back()) {
-        throw std::invalid_argument("Forward cache output size does not match network output layer size.");
-    }
-
-    if (target.size() != output_logits.size()) {
-        throw std::invalid_argument("Target size does not match network output layer size.");
-    }
-
-    for (const double logit : output_logits) {
-        if (!std::isfinite(logit)) {
-            throw std::invalid_argument("Output logits must be finite.");
-        }
-    }
-
-    for (const double target_value : target) {
-        if (!std::isfinite(target_value)) {
-            throw std::invalid_argument("Target values must be finite.");
-        }
-    }
     const double value = objective.sample_loss(objective_input, target);
-    if (!std::isfinite(value)) {
-        throw std::invalid_argument("Objective sample loss must be finite.");
-    }
+    detail::require_finite(value, "Objective sample loss");
 
     return value;
 }
@@ -836,9 +612,7 @@ void compute_losses_range(
 
 // BCE
 double batch_loss(const MLP& network, const Dataset& batch) {
-    if (batch.empty()) {
-        throw std::invalid_argument("Batch must not be empty.");
-	}
+    detail::require_nonempty(batch.size(), "Batch");
     double sum = std::accumulate(batch.begin(), batch.end(), 0.0,
         [&network](double accumulated_cost, const Sample& sample) {
 		    const ForwardCache cache = forward_pass(network, sample.input);
@@ -853,9 +627,7 @@ double batch_loss(const MLP& network, const Dataset& batch, const ObjectiveFunct
 {
     validate_objective_functions(objective);
 
-    if (batch.empty()) {
-        throw std::invalid_argument("Batch must not be empty.");
-    }
+    detail::require_nonempty(batch.size(), "Batch");
     
     const ObjectiveFunctions local_objective = objective;
     const double sum = loss_sum_range(
@@ -888,9 +660,7 @@ double batch_loss(
     detail::validate_execution_options(execution);
     validate_objective_functions(objective);
 
-    if (batch.empty()) {
-        throw std::invalid_argument("Batch must not be empty.");
-    }
+    detail::require_nonempty(batch.size(), "Batch");
 
     const std::size_t worker_count = detail::effective_worker_count(execution, batch.size());
 
@@ -981,23 +751,14 @@ void validate_objective_config(const ObjectiveConfig& config)
                 "Regularization term name must not be empty."
             );
         }
-        if (!std::isfinite(term.coefficient)) {
-            throw std::invalid_argument(
-                "Regularization term must be finite"
-            );
-        }
-        if (term.coefficient < 0.0) {
-            throw std::invalid_argument(
-                "Regularization term coefficient must be non-negative."
-            );
-        }
+        detail::require_nonnegative(term.coefficient, "Regularization coefficient");
         if (!term.value) {
             throw std::invalid_argument(
                 "Regularization term must provide value callback."
             );
         }
         if (term.proximal) {
-            if (!term.proximal_update) {
+            if (!term.proximal_update && !term.metric_proximal_update) {
                 throw std::invalid_argument(
                     "Proximal regularization term must provide proximal callback."
                 );
@@ -1088,16 +849,19 @@ void apply_proximal_updates(
 {
     validate_objective_config(config);
     validate_network(network);
-    if (!std::isfinite(effective_step_size) || effective_step_size <= 0.0) {
-        throw std::invalid_argument(
-            "A proximal update requires a positive finite step size."
-        );
-    }
+    detail::require_positive(effective_step_size, "Proximal step size");
 
     MLP candidate = network;
     for (const RegularizationTerm& term : config.regularizers) {
         if (term.proximal) {
-            term.proximal_update(candidate, effective_step_size);
+            if (term.metric_proximal_update) {
+                auto parameters = parameters_of(candidate);
+                auto flat = parameters.flatten();
+                term.metric_proximal_update(flat, Values(flat.size(), effective_step_size));
+                parameters.unflatten(flat);
+            } else {
+                term.proximal_update(candidate, effective_step_size);
+            }
             validate_network(candidate);
         }
     }
@@ -1176,8 +940,7 @@ NetworkGradients objective_hessian_vector_product(
     validate_objective_config(objective);
     validate_network(network);
     validate_gradients_like(network, parameter_tangent);
-    if (batch.empty())
-        throw std::invalid_argument("Objective HVP batch must not be empty.");
+    detail::require_nonempty(batch.size(), "Batch");
     NetworkGradients averaged_hvp = make_zero_gradients_like(network);
     const auto evaluate = [&](const std::size_t index) {
         const Sample& sample = batch[index];
@@ -1300,11 +1063,7 @@ RegularizationTerm make_l2_regularization(
     const bool include_biases
 )
 {
-    if (!std::isfinite(scalar) || scalar < 0.0) {
-        throw std::invalid_argument(
-            "L2 regularization scalar must be finite and non-negative."
-        );
-    }
+    detail::require_nonnegative(scalar, "Regularization coefficient");
 
     RegularizationTerm term;
     term.name = "L2 Regularization";
@@ -1414,10 +1173,7 @@ RegularizationTerm make_l1_regularization(
     const L1RegularizationOptions options
 )
 {
-    if (!std::isfinite(coefficient))
-        throw std::invalid_argument("The L1 regularization constant must be finite.");
-    if (coefficient < 0)
-        throw std::invalid_argument("The L1 regularization constant must be nonnegative.");
+    detail::require_nonnegative(coefficient, "Regularization coefficient");
     switch (options.method) {
         case L1Method::Subgradient:
             return make_l1_regularization_subgradient(
@@ -1465,16 +1221,8 @@ RegularizationTerm eps_make_l1_regularization_smooth(
     const double epsilon
 )
 {
-    if (!std::isfinite(scalar) || scalar < 0.0) {
-        throw std::invalid_argument(
-            "Epsilon-smoothed L1 coefficient must be finite and non-negative."
-        );
-    }
-    if (!std::isfinite(epsilon) || epsilon <= 0.0) {
-        throw std::invalid_argument(
-            "Epsilon-smoothed L1 requires a positive finite epsilon."
-        );
-    }
+    detail::require_nonnegative(scalar, "Regularization coefficient");
+    detail::require_positive(epsilon, "Epsilon");
 
     RegularizationTerm term;
     term.name = "L1 Regularization Eps";
@@ -1557,17 +1305,8 @@ RegularizationTerm log_make_l1_regularization_smooth(
     const double temperature
 )
 {
-    if (!std::isfinite(scalar) || scalar < 0.0) {
-        throw std::invalid_argument(
-            "Log-cosh-smoothed L1 coefficient must be finite and non-negative."
-        );
-    }
-    if (!std::isfinite(temperature) || temperature <= 0.0) {
-        throw std::invalid_argument(
-            "Log-smooth L1 regularization temperature must be "
-            "finite and positive."
-        );
-    }
+    detail::require_nonnegative(scalar, "Regularization coefficient");
+    detail::require_positive(temperature, "Temperature");
 
     RegularizationTerm term;
     term.name = "Log Smooth L1 Regularization";
@@ -1626,11 +1365,7 @@ RegularizationTerm make_l1_regularization_Proximal(
     const bool include_biases
 )
 {
-    if (!std::isfinite(scalar) || scalar < 0.0) {
-        throw std::invalid_argument(
-            "L1 regularization scalar must be finite and non-negative."
-        );
-    }
+    detail::require_nonnegative(scalar, "Regularization coefficient");
 
     RegularizationTerm term;
     term.name = "L1 Regularization";
@@ -1655,15 +1390,11 @@ RegularizationTerm make_l1_regularization_Proximal(
         return l1_sum;
     };
     term.proximal = true;
+    term.separable_proximal = true;
     term.proximal_update = [scalar, include_biases](MLP &network, const double step_size)
     {
         validate_network(network);
-        if (!std::isfinite(step_size) || step_size <= 0.0)
-        {
-            throw std::invalid_argument(
-                "Proximal L1 requires a positive finite step size."
-            );
-        }
+        detail::require_positive(step_size, "Proximal step size");
         const double threshold = step_size * scalar;
         if (!std::isfinite(threshold))
         {
@@ -1709,11 +1440,7 @@ RegularizationTerm make_l1_regularization_subgradient(
     const bool include_biases
 )
 {
-    if (!std::isfinite(scalar) || scalar < 0.0) {
-        throw std::invalid_argument(
-            "L1 regularization scalar must be finite and non-negative."
-        );
-	}
+    detail::require_nonnegative(scalar, "Regularization coefficient");
 
 	RegularizationTerm term;
     term.name = "L1 Regularization";
@@ -1772,19 +1499,9 @@ RegularizationTerm make_elastic_net_regularization(
     const ElasticNetOptions options
 )
 {
-    if (!std::isfinite(options.l1_coefficient) ||
-        options.l1_coefficient < 0.0) {
-        throw std::invalid_argument(
-            "Elastic-net L1 coefficient must be finite and non-negative."
-        );
-    }
+    detail::require_nonnegative(options.l1_coefficient, "L1 coefficient");
 
-    if (!std::isfinite(options.l2_coefficient) ||
-        options.l2_coefficient < 0.0) {
-        throw std::invalid_argument(
-            "Elastic-net L2 coefficient must be finite and non-negative."
-        );
-    }
+    detail::require_nonnegative(options.l2_coefficient, "L2 coefficient");
 
     switch (options.l1.method) {
     case L1Method::Subgradient:
@@ -1792,21 +1509,11 @@ RegularizationTerm make_elastic_net_regularization(
         break;
 
     case L1Method::EpsilonSmooth:
-        if (!std::isfinite(options.l1.epsilon) ||
-            options.l1.epsilon <= 0.0) {
-            throw std::invalid_argument(
-                "Epsilon-smoothed elastic net requires a positive finite epsilon."
-            );
-        }
+        detail::require_positive(options.l1.epsilon, "Epsilon");
         break;
 
     case L1Method::LogCoshSmooth:
-        if (!std::isfinite(options.l1.temperature) ||
-            options.l1.temperature <= 0.0) {
-            throw std::invalid_argument(
-                "Log-cosh-smoothed elastic net requires a positive finite temperature."
-            );
-        }
+        detail::require_positive(options.l1.temperature, "Temperature");
         break;
 
     default:
@@ -1969,6 +1676,7 @@ RegularizationTerm make_elastic_net_regularization(
 
     if (use_proximal_l1) {
         term.proximal = true;
+        term.separable_proximal = true;
 
         term.proximal_update = [options](
             MLP& network,
@@ -1976,12 +1684,7 @@ RegularizationTerm make_elastic_net_regularization(
         ) {
             validate_network(network);
 
-            if (!std::isfinite(effective_step_size) ||
-                effective_step_size <= 0.0) {
-                throw std::invalid_argument(
-                    "Proximal elastic net requires a positive finite step size."
-                );
-            }
+            detail::require_positive(effective_step_size, "Proximal step size");
 
             const double threshold =
                 effective_step_size * options.l1_coefficient;

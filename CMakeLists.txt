@@ -4,6 +4,13 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" NABLANET_VERSION)
 string(STRIP "${NABLANET_VERSION}" NABLANET_VERSION)
 project(NablaNet VERSION ${NABLANET_VERSION} LANGUAGES CXX)
 
+# The contributor checks must actually use the requested compiler family.
+if(DEFINED NABLANET_EXPECT_COMPILER AND
+   NOT CMAKE_CXX_COMPILER_ID STREQUAL NABLANET_EXPECT_COMPILER AND
+   NOT (NABLANET_EXPECT_COMPILER STREQUAL "Clang" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang"))
+    message(FATAL_ERROR "Expected ${NABLANET_EXPECT_COMPILER}, got ${CMAKE_CXX_COMPILER_ID} at ${CMAKE_CXX_COMPILER}")
+endif()
+
 include(GNUInstallDirs)
 include(CTest)
 include(CMakePackageConfigHelpers)
@@ -15,16 +22,26 @@ option(NABLANET_BUILD_EXAMPLES "Build NablaNet usage examples" OFF)
 
 set(NABLANET_CORE_SOURCES
     src/common.cpp
+    src/datasets.cpp
+    src/equations.cpp
+    src/evaluation.cpp
+    src/noise.cpp
     src/execution.cpp
+    src/gradient_transforms.cpp
     src/mlp.cpp
     src/norms.cpp
     src/objective_functions.cpp
     src/optimizers.cpp
+    src/parameters.cpp
+    src/problem.cpp
+    src/groups.cpp
     src/train.cpp
     src/wolfe_analysis.cpp
 )
 
 add_library(NablaNet STATIC ${NABLANET_CORE_SOURCES})
+target_include_directories(NablaNet PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+include(cmake/EmbedTables.cmake)
 add_library(NablaNet::NablaNet ALIAS NablaNet)
 target_link_libraries(NablaNet PUBLIC Threads::Threads)
 
@@ -47,6 +64,20 @@ if(NABLANET_BUILD_EXAMPLES)
     add_executable(nablanet_example examples/nablanet_library_example.cpp)
     target_link_libraries(nablanet_example PRIVATE NablaNet::NablaNet)
 
+    add_executable(nablanet_parameters examples/parameters.cpp)
+    target_link_libraries(nablanet_parameters PRIVATE NablaNet::NablaNet)
+
+    add_executable(nablanet_problem examples/problem.cpp)
+    target_link_libraries(nablanet_problem PRIVATE NablaNet::NablaNet)
+
+    add_executable(nablanet_groups examples/groups.cpp)
+    target_link_libraries(nablanet_groups PRIVATE NablaNet::NablaNet)
+
+    foreach(example IN ITEMS power_plant letter_recognition heat_equation equations)
+        add_executable(nablanet_${example} examples/${example}.cpp)
+        target_link_libraries(nablanet_${example} PRIVATE NablaNet::NablaNet)
+    endforeach()
+
     add_executable(nablanet_concurrency_benchmark examples/concurrency_benchmark.cpp)
     target_link_libraries(nablanet_concurrency_benchmark PRIVATE NablaNet::NablaNet)
 endif()
@@ -65,13 +96,25 @@ if(BUILD_TESTING)
         endif()
     endfunction()
 
+    add_nablanet_test(nablanet_test_parameters tests/test_parameters.cpp Numerics)
+    add_nablanet_test(nablanet_test_problem tests/test_problem.cpp Optimizers)
+    add_nablanet_test(nablanet_test_groups tests/test_groups.cpp Optimizers)
+    add_nablanet_test(nablanet_test_datasets tests/test_datasets.cpp Datasets)
+    add_nablanet_test(nablanet_test_equations tests/test_equations.cpp Numerics)
     add_nablanet_test(nablanet_test_numerics tests/test_numerics.cpp Numerics)
+    add_nablanet_test(nablanet_test_validation tests/test_validation.cpp Numerics)
     add_nablanet_test(nablanet_test_norms tests/test_norms.cpp Numerics)
     add_nablanet_test(nablanet_test_initializers tests/test_initializers.cpp Initialization)
     add_nablanet_test(nablanet_test_activations tests/test_activations.cpp Activations)
     add_nablanet_test(nablanet_test_parallel tests/test_parallel.cpp Parallel)
     set_tests_properties(nablanet_test_parallel PROPERTIES TIMEOUT 60)
     add_nablanet_test(nablanet_test_adamw tests/test_adamw.cpp Optimizers)
+    add_nablanet_test(nablanet_test_optimizer_contract tests/test_optimizer_contract.cpp Optimizers)
+    add_nablanet_test(nablanet_test_optimizer_schedules tests/test_optimizer_schedules.cpp Optimizers)
+    add_nablanet_test(nablanet_test_gradient_transforms tests/test_gradient_transforms.cpp Optimizers)
+    add_nablanet_test(nablanet_test_optimizer_pipeline tests/test_optimizer_pipeline.cpp Optimizers)
+    add_nablanet_test(nablanet_test_training_observer tests/test_training_observer.cpp Training)
+    add_nablanet_test(nablanet_test_evaluation tests/test_evaluation.cpp Evaluation)
     add_nablanet_test(nablanet_test_cadamw tests/test_cadamw.cpp Optimizers)
     add_nablanet_test(nablanet_test_proximal tests/test_proximal.cpp Regularization)
     add_nablanet_test(nablanet_test_regularization tests/test_regularization.cpp Regularization)
@@ -96,8 +139,12 @@ install(DIRECTORY include/nablanet
     FILES_MATCHING PATTERN "*.hpp"
 )
 
-install(FILES LICENSE.txt
+install(FILES LICENSE.txt DATASET_CREDITS.md
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/NablaNet
+)
+
+install(FILES data/NOTICE.txt data/manifest.json
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/NablaNet/data
 )
 
 install(EXPORT NablaNetTargets

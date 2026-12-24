@@ -387,6 +387,56 @@ void test_shared_executor_and_nested_calls() {
     same(batch_loss(f.network, f.batch, nested), batch_loss(f.network, f.batch, nested, execution));
 }
 
+void test_observer_preserves_parallel_training() {
+    struct Observer final : TrainingObserver {
+        std::thread::id caller = std::this_thread::get_id();
+        Values losses;
+        void on_step_begin(const OptimizerProperties& previous) override {
+            require(std::this_thread::get_id() == caller, "Step began on a batch worker");
+            require(previous.completed_steps == losses.size(), "Observer saw an incorrect schedule index");
+        }
+        void on_step_end(const TrainingStepResult& step) override {
+            require(std::this_thread::get_id() == caller, "Step ended on a batch worker");
+            if (step.updated) losses.push_back(step.new_loss);
+        }
+    };
+
+    const Fixture f(15);
+    const auto objective = make_objective_config(make_mean_squared_error_objective(), make_l2_regularization(0.01));
+    const auto pool = std::make_shared<BatchExecutor>(3);
+    for (const auto& spec : {make_momentum_sgd(), make_adamw(), make_lbfgs(), make_newton_cg()}) {
+        auto serial = f.network, parallel = f.network;
+        TrainingConfig config;
+        config.max_epochs = 2;
+        if (spec.supports_batch_mode(BatchMode::MiniBatch)) {
+            config.batch_mode = BatchMode::MiniBatch;
+            config.batch_size = 7; // Includes a one-sample tail.
+            config.shuffle = true;
+            config.shuffle_seed = 23;
+        }
+        config.gradient_clipping.global = {.max_value = 0.1, .max_norm = 0.2};
+        config.gradient_clipping.groups.push_back({
+            {{0, ParameterKind::Weights}, {1, ParameterKind::Biases}}, {.max_norm = 0.1}
+        });
+        const auto optimizer = with_cautious(spec);
+        const auto expected = train(serial, f.batch, optimizer, config, objective);
+
+        Observer observer;
+        config.observer = &observer;
+        config.record_history = false;
+        config.execution = {3, pool};
+        const auto actual = train(parallel, f.batch, optimizer, config, objective);
+        same(serial, parallel);
+        same(expected.losses, observer.losses);
+        same(expected.final_loss, actual.final_loss);
+        require(actual.losses.empty() && expected.steps == actual.steps && expected.stop_reason == actual.stop_reason,
+                "Parallel observation changed training decisions or enabled history");
+        require(expected.optimizer_properties.current_step_size == actual.optimizer_properties.current_step_size &&
+                expected.optimizer_properties.batch_size == actual.optimizer_properties.batch_size,
+                "Parallel observation changed the last accepted properties");
+    }
+}
+
 void test_training_and_optimizer_propagation() {
     const Fixture f(35);
     const auto base_data = make_mean_squared_error_objective();
@@ -466,6 +516,7 @@ int main() {
         test_regularization_runs_once_on_caller();
         test_shared_executor_and_nested_calls();
         test_training_and_optimizer_propagation();
+        test_observer_preserves_parallel_training();
         std::cout << "[PASS] reusable batch workers, exact reductions, failures, and training\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1,0 +1,16 @@
+Bundled data notice
+
+Combined Cycle Power Plant (2014), Pınar Tüfekci and Heysem Kaya
+https://doi.org/10.24432/C5002N
+One complete worksheet reformatted as CSV, with original values and order.
+
+Letter Recognition (1991), David Slate
+https://doi.org/10.24432/C5ZP40
+Original data bytes. The loader encodes A-Z as IDs 0-25.
+
+Both tables come from the UCI Machine Learning Repository under Creative
+Commons Attribution 4.0 International (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+Keep the attribution and license link, and indicate changes on redistribution.
+No endorsement is implied. See DATASET_CREDITS.md for complete citations.
+NablaNet's MIT code license is separate.

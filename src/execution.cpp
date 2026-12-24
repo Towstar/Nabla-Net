@@ -1,3 +1,4 @@
+#include "detail/validation.hpp"
 #include <nablanet/execution.hpp>
 #include "detail/execution.hpp"
 
@@ -32,7 +33,7 @@ struct BatchExecutor::Impl {
     bool stopping = false;
 
     explicit Impl(const std::size_t count) : capacity(count) {
-        if (count == 0) throw std::invalid_argument("Worker budget must be greater than zero.");
+        detail::require_positive_count(count, "Worker budget");
         if (count == 1) return;
         workers.reserve(count);
         threads.reserve(count);
@@ -127,8 +128,7 @@ struct ExecutionAccess {
 };
 
 void validate_execution_options(const BatchExecutionOptions& execution) {
-    if (execution.max_workers == 0)
-        throw std::invalid_argument("Worker budget must be greater than zero.");
+    require_positive_count(execution.max_workers, "Worker budget");
 }
 
 std::size_t effective_worker_count(

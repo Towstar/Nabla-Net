@@ -1,17 +1,24 @@
 #pragma once
 
 #include "execution.hpp"
+#include "schedules.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <functional>
 
 namespace nablanet {
 
 using Values = std::vector<double>;
+
+// One joint proximal solve in flat parameter order. A zero rate fixes a coordinate.
+using MetricProximalUpdate = std::function<void(Values&, std::span<const double>)>;
 
 // Activation scaffolding. The scalar aliases are used by the helper for
 // elementwise activations. The public activation callbacks operate on whole
@@ -337,6 +344,9 @@ struct LineSearchResult {
     MLP selected_network;
     NetworkGradients selected_gradient;
     std::vector<LineSearchTrial> history;
+    // Available for general problems and MLP optimizer steps alike.
+    Values selected_point{};
+    Values selected_derivative{};
 };
 
 /// <summary>
@@ -346,6 +356,7 @@ struct LineSearchResult {
 /// <para><c>new_loss</c> (<c>double</c>).</para>
 /// <para><c>gradient_norm</c> (<c>double</c>).</para>
 /// <para><c>effective_step_size</c> (<c>std::optional&lt;double&gt;</c>).</para>
+/// <para><c>effective_momentum</c> and <c>effective_weight_decay</c> contain active coefficients, including zero.</para>
 /// <para><c>line_search</c> (<c>LineSearchResult</c>).</para>
 /// </summary>
 struct TrainingStepResult {
@@ -355,6 +366,20 @@ struct TrainingStepResult {
     double gradient_norm{};
     std::optional<double> effective_step_size{};
     LineSearchResult line_search;
+    std::optional<double> effective_momentum{};
+    std::optional<double> effective_weight_decay{};
+    detail::AdditionalScheduleValues additional_schedule_values{};
+
+    /// Report the value used for this attempt. Only an updated result is published.
+    template<class Tag, class Signature>
+    void record_schedule_value(ScheduleKey<Tag, Signature> key, typename ScheduleKey<Tag, Signature>::value_type value) {
+        if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::MomentumTag>>)
+            effective_momentum = value;
+        else if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::WeightDecayTag>>)
+            effective_weight_decay = value;
+        else
+            additional_schedule_values.record(key, std::move(value));
+    }
 };
 
 /// <summary>
@@ -390,6 +415,9 @@ struct RegularizationTerm {
     bool smooth{ true };
     bool includes_biases{ false };
 	double coefficient{ 0.0 };
+    // A coordinatewise proximal update can be restricted to a group.
+    bool separable_proximal{};
+    MetricProximalUpdate metric_proximal_update{};
 };
 
 /// <summary>
