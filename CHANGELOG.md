@@ -6,6 +6,29 @@ breaking changes.
 
 ## Unreleased
 
+- Added evaluation reports for classification, regression and custom metrics.
+  Evaluation supports held-out data, independent prediction functions and
+  optional ordered predictions and confusion matrices.
+- Added training callbacks and epoch observers with sample-weighted loss,
+  per-group optimizer settings and configurable logging intervals and formats.
+  Rebuild the library and applications together after updating.
+- Bundled the UCI Combined Cycle Power Plant and Letter Recognition tables
+  with CC BY 4.0 credits, offline CMake resources and a verification script.
+  Added six generated equation benchmarks with clean references, analytical
+  derivatives or exact stochastic transitions and customizable measurement noise.
+- Extended original MLP callbacks to grouped training and manual MLP steps.
+  Added joint metric proximal updates, owning parameter bindings and checked
+  vector and model rebinding across reallocations.
+- Added block and group freezing, projected derivatives and curvature,
+  per-group clipping, learning rates, momentum and decoupled decay. Live
+  optimizers expose inherited and overridden schedules and report accepted
+  group coefficients atomically. First-order state pauses for frozen blocks.
+- Unified built-in optimizers and training around differentiable problems,
+  including custom models, callable objectives, manual steps and optional
+  Hessian-vector products. Added a steepest-descent retry for strict L-BFGS
+  when a history direction satisfies only sufficient decrease.
+- Added validated parameter layouts, mutable and read-only block views,
+  MLP and derivative adapters, reversible flattening, norms and transforms.
 - Optimizers manage accepted-step properties and schedule indices directly.
   Existing `reset` and `step` overrides remain supported. New subclasses can
   implement `reset_impl` and `step_impl` for automatic tracking on direct calls.

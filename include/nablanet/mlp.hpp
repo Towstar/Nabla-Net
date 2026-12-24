@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -15,6 +16,9 @@
 namespace nablanet {
 
 using Values = std::vector<double>;
+
+// One joint proximal solve in flat parameter order. A zero rate fixes a coordinate.
+using MetricProximalUpdate = std::function<void(Values&, std::span<const double>)>;
 
 // Activation scaffolding. The scalar aliases are used by the helper for
 // elementwise activations. The public activation callbacks operate on whole
@@ -340,6 +344,9 @@ struct LineSearchResult {
     MLP selected_network;
     NetworkGradients selected_gradient;
     std::vector<LineSearchTrial> history;
+    // Available for general problems and MLP optimizer steps alike.
+    Values selected_point{};
+    Values selected_derivative{};
 };
 
 /// <summary>
@@ -408,6 +415,9 @@ struct RegularizationTerm {
     bool smooth{ true };
     bool includes_biases{ false };
 	double coefficient{ 0.0 };
+    // A coordinatewise proximal update can be restricted to a group.
+    bool separable_proximal{};
+    MetricProximalUpdate metric_proximal_update{};
 };
 
 /// <summary>

@@ -1,14 +1,76 @@
 # NablaNet
 
-NablaNet is a dependency-free C++20 multilayer-perceptron library written
-from first principles. It is an MIT-licensed educational project: the public
-API and test suite are designed to make model construction, objectives,
+NablaNet is a dependency-free C++20 optimization and multilayer-perceptron library written
+from first principles. The code uses the MIT license. The public API and
+test suite are designed to make model construction, objectives,
 optimization, and curvature methods inspectable.
 
 The initial `0.x` series is static-library only. It provides dense MLPs,
 configurable activations and initializers, binary/softmax objectives, MSE,
 regularization, SGD through AdamW/CAdamW, deterministic training, exact
 Hessian-vector products, Newton-CG, and L-BFGS.
+
+## Bundled datasets
+
+All three calls work offline from any directory, including after installation.
+Link `NablaNet::NablaNet` and include the public umbrella header.
+
+```cpp
+#include <nablanet/nablanet.hpp>
+
+int main() {
+    using namespace nablanet;
+    auto power = load_power_plant();
+    auto letters = load_letter_recognition();
+    auto heat = load_heat_equation();
+}
+```
+
+| Dataset | Contents | Runnable example |
+| --- | --- | --- |
+| Power Plant | 9,568 rows, 4 inputs, electrical output in MW | [Regression](examples/power_plant.cpp) |
+| Letter Recognition | 20,000 rows, 16 inputs, 26 classes | [Classification](examples/letter_recognition.cpp) |
+| Heat | 10,000 supervised points plus conditions, collocation points and a clean grid | [Supervised field regression](examples/heat_equation.cpp) |
+| Generated equations | Analytical `Heat1D`, `BurgersTravelingWave1D`, `ExponentialDecayODE`, `UnderdampedOscillatorODE` and exact grid transitions for `OrnsteinUhlenbeckSDE` and `GeometricBrownianMotionSDE` | [Presets, paths and noise](examples/equations.cpp) |
+
+The two tables return `TabularDataset` with raw `.samples` in source order.
+Heat returns `EquationDataset` with trainable `.observations` and a separate
+`.reference` grid. Choose a preset or pass its physical parameters directly.
+
+```cpp
+#include <nablanet/nablanet.hpp>
+#include <random>
+
+int main() {
+    using namespace nablanet;
+    GenerationOptions options;
+    options.noise_seed = 123;
+    options.observation_noise = Noise::builtin(NoiseKind::Gaussian, 0.02);
+    auto wave = generate_equation(EquationKind::BurgersTravelingWave1D, options);
+
+    options.observation_noise = Noise::custom(
+        [d = std::student_t_distribution<double>{5}](NoiseRng& rng) mutable -> double {
+            return 0.02 * d(rng);
+        });
+    auto heat = generate_equation(HeatParameters{.alpha = 0.2}, options);
+}
+```
+
+A custom law needs only a copyable callable returning the final additive error.
+It requires no metadata, subclass, registration, enum change or library edit.
+Here `0.02` is the Gaussian standard deviation and a scale multiplier for
+Student-t. [The dataset guide](docs/datasets.md) covers sampling, splitting,
+training-only preprocessing, process noise and measurement noise.
+
+**Data credits.** Pınar Tüfekci and Heysem Kaya created
+[Combined Cycle Power Plant](https://doi.org/10.24432/C5002N). NablaNet
+converts one complete worksheet to CSV. David Slate created
+[Letter Recognition](https://doi.org/10.24432/C5ZP40). Its original table
+is embedded unchanged and the loader encodes A–Z as 0–25. Both datasets
+come from the UCI Machine Learning Repository under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+See [dataset credits and modification notices](DATASET_CREDITS.md).
+The equation benchmarks are generated independently from the models in the guide.
 
 ## Requirements
 
@@ -141,6 +203,263 @@ symbols live in `namespace nablanet`:
 
 const nablanet::MLP network = nablanet::make_mlp({2, 3, 1}, 7);
 ```
+
+## Training events and evaluation
+
+For a classification problem with one-hot training targets, pass your existing
+model and dataset to `make_problem`. The [letter example](examples/letter_recognition.cpp)
+also shows how to prepare the inputs and evaluate the original integer labels.
+
+```cpp
+using namespace nablanet;
+auto problem = make_problem(model, training,
+    make_objective_config(make_softmax_cross_entropy_objective()));
+
+TrainingConfig config;
+config.batch_mode = BatchMode::MiniBatch;
+config.batch_size = 128;
+config.max_epochs = 20;
+config.shuffle = true;
+config.shuffle_seed = 42;
+config.on_epoch_end = epoch_logger(std::cout);
+
+const auto training_report = train(problem, make_adamw(), config);
+const auto scores = evaluate(problem, test, Metrics::MulticlassClassification);
+scores.print("Test");
+const double accuracy = scores.get(Metrics::Accuracy); // Fraction in [0, 1]
+```
+
+### Callbacks and observers
+
+Observation is enabled by default and silent until you register a callback
+or observer. Set `config.observer_enabled = false` to silence both for a run
+without clearing them or changing `record_history`. The logger prints the
+sample-weighted mean of accepted post-update batch losses and the last
+accepted rate and decay for each active group. Use `epoch_logger(std::cout, 5)`
+to print every fifth epoch and the configured final epoch.
+
+For custom output, pass a formatter first. It receives the selected stream
+and the complete epoch report. This example prints CSV rows for the epoch,
+total accepted steps and mean loss.
+
+```cpp
+auto csv = [](std::ostream& out, const nablanet::EpochReport& epoch) {
+    out << epoch.epoch << ','
+        << epoch.optimizer_properties.completed_steps << ','
+        << epoch.average_loss << '\n';
+};
+config.on_epoch_end = nablanet::epoch_logger(csv, std::cout, 5);
+```
+
+Both overloads default to every epoch and always include the configured
+final epoch. The formatter supplies its own separators and line ending.
+You can use a lambda, a function or a named `nablanet::EpochFormatter`.
+The logger stores the callable by value and borrows the stream. Keep the
+stream and any referenced captures alive through training.
+
+```cpp
+config.on_step_end = [](const TrainingStepResult& step) {
+    if (step.updated) std::cout << step.new_loss << '\n';
+};
+
+// Replace the logger with validation at each completed epoch.
+// Reserve the test set for final evaluation.
+config.on_epoch_end = [&](const EpochReport& epoch) {
+    const auto scores = evaluate(problem, validation, {Metrics::Accuracy});
+    std::cout << epoch.epoch << "  " << epoch.average_loss
+              << "  validation accuracy " << scores.get(Metrics::Accuracy) << '\n';
+};
+```
+
+| TrainingConfig hook | Argument | When it runs |
+|---|---|---|
+| `on_training_begin` | None | After validation and optimizer initialization |
+| `on_epoch_begin` | `const EpochInfo&` | Before each dataset pass, numbered from 1 |
+| `on_step_begin` | `const OptimizerProperties&` | Just before an optimizer attempt |
+| `on_step_end` | `const TrainingStepResult&` | After each attempt, including rejections |
+| `on_epoch_end` | `const EpochReport&` | After the final accepted batch in a pass |
+| `on_training_end` | `const TrainingReport&` | At normal completion, including early stops |
+
+`EpochReport::average_loss` uses each batch's size, so a short final batch has
+proportionally less influence. Use `evaluate` to measure the whole dataset at
+one fixed set of parameters. A partial epoch produces no end event.
+`minimize` has no dataset passes and emits no epoch events.
+
+Existing `TrainingObserver` subclasses can override the same six events.
+Set `config.observer = &observer` to use one. When both are registered the
+virtual method runs first, followed by the direct callback. Both run
+synchronously on the caller thread. Keep referenced streams, observers and
+captures alive through training. Exceptions propagate, and accepted updates
+remain committed. Rebuild apps and the library together after upgrading.
+
+### Evaluation and custom metrics
+
+```cpp
+EvaluationConfig evaluation{
+    .metrics = {Metrics::Accuracy, Metrics::Precision, Metrics::Recall,
+                Metrics::F1, Metrics::ConfusionMatrix, make_top_k_accuracy(5)},
+    .batch_size = 128,
+    .include_loss = true,
+    .include_regularization = false,
+    .store_predictions = false,
+    .execution = {.max_workers = 4}
+};
+auto report = evaluate(problem, test, evaluation);
+std::cout << report << '\n';
+const auto& counts = report.confusion_matrix; // [actual][predicted]
+```
+
+- `evaluate(problem, rows)` returns the mean data loss. All metrics share
+  the same forward pass per row. Scores and optional stored predictions use
+  the objective's input domain, for example logits for cross-entropy or
+  activated outputs for mean squared error. Regularization is opt-in and
+  added once. `evaluate(model, rows, {Metrics::Accuracy})` uses the MLP's
+  activated outputs with no implicit loss.
+- `Metrics::MulticlassClassification` selects accuracy, precision, recall and
+  F1. When a classification metric is selected, evaluation accepts one-hot
+  targets or integer class IDs. For loss computation it expands multiclass
+  IDs and uses the positive-class entry of a binary one-hot target for a
+  single output. For loss-only evaluation, supply targets in the format
+  expected by the objective. Ties favor the lower index. Multiclass
+  precision, recall and F1 are macro averages over classes present in targets
+  or predictions, with undefined ratios set to zero. A single output uses
+  positive-class scores and a threshold of 0 for logits or 0.5 for activated
+  outputs. Override it with `binary_threshold`.
+- `Metrics::Regression` selects MSE, RMSE, MAE and R². Errors are averaged
+  across all coordinates. R² averages per-output scores, assigning constant
+  targets 1 for perfect prediction and 0 otherwise.
+- Report values are available via `get` for scalar metrics, `confusion_matrix`
+  for counts and `predictions` for optional outputs in input order.
+  `print("Test")` and stream insertion summarize the scalar results.
+
+Use a prediction callable for other model types or to convert normalized
+outputs back to the original units, as in the [power plant example](examples/power_plant.cpp).
+Rows can have arbitrary inputs and must expose stable `Values` targets.
+
+```cpp
+auto bias = make_mean_metric("bias", [](const Values& prediction, const Values& target) {
+    return prediction.at(0) - target.at(0);
+});
+auto predict = [&](const auto& input) { return my_model.predict(input); };
+auto scores = evaluate(predict, rows, {Metrics::MAE, bias});
+```
+
+A predictor returns a `Values` vector. To supply a loss, use
+`evaluate(predict, rows, evaluation, sample_loss)`. Parallel prediction
+requires thread-safe callbacks. Metric updates and loss reduction follow
+row order on the caller thread. For a stateful metric, implement
+`Metric::update` and `Metric::result`, then pass a factory returning a fresh
+`std::unique_ptr<Metric>` to `make_custom_metric(name, factory)`.
+
+## Named parameters
+
+```cpp
+using namespace nablanet;
+auto net = make_mlp({3, 2, 1}, 42);
+auto p = parameters_of(net);
+Values saved = p.flatten();
+p["layers.0.weights"](1, 2) = 0.25;
+p.unflatten(saved);
+
+Values buffer(p.total_count());
+ParameterTangent tangent = p.bind(buffer);
+tangent["layers.1.biases"](0) = 1.0;
+```
+
+`ParameterLayout` owns names, shapes, kinds, optional layer indices and
+trainability flags. Blocks follow declaration order with contiguous logical
+offsets. The last axis varies fastest. An empty shape is a scalar. Dimensions
+must be positive and counts must fit in `size_t`. Compatibility compares names,
+shapes, kinds and layers in order. Trainability does not change storage.
+
+```cpp
+ParameterLayout layout({{"field", {2, 3, 4}}, {"scale", {}}});
+Values field(24), scale{1};
+Parameters variables(layout, {std::span(field), std::span(scale)});
+variables["field"](1, 2, 3) = variables["scale"]();
+```
+
+Vector and MLP bindings follow reallocations and same-shape replacements.
+Keep the bound object alive. A changed shape or count fails on access.
+Explicit spans and spans returned by `values()` require stable addresses.
+Use `Parameters::own(layout, std::move(values))` or `make_problem(Values{1, 2}, objective)`
+to transfer ownership. A copied block retains owned storage. Like a span,
+a const handle can still reference writable values. Use `ConstParameters`, a const model or a const buffer for read-only
+access. Each block is contiguous and the blocks must be disjoint. The MLP
+adapter walks the separate weights (output by input) and biases of each layer.
+`parameters_of(net, gradient)` uses that order for existing MLP derivatives.
+
+`flatten()` returns an independent vector. `flatten_into(span)` reuses a buffer.
+`unflatten(span)` validates length and finiteness before restoring every block,
+including frozen values. Partial buffer overlap is rejected. Use `bind` for
+zero-copy access to flat gradients, directions or tangents. The layout is
+shared. `parameter_norm` passes one snapshot to the norm callback. Named
+clipping and cautious masking work directly on the spans. See
+[the parameter example](examples/parameters.cpp).
+
+## Differentiable problems
+
+```cpp
+using namespace nablanet;
+Values point{2, -1};
+DifferentiableObjective bowl{
+    [](const Values& p) { return p[0]*p[0] + 3*p[1]*p[1]; },
+    [](const Values& p) { return Values{2*p[0], 6*p[1]}; },
+    [](const Values&, const Values& v) { return Values{2*v[0], 6*v[1]}; }
+};
+auto result = minimize(point, bowl, make_newton_cg(), {.gradient_tolerance = 1e-9});
+```
+
+The [Rosenbrock example](examples/problem.cpp) runs L-BFGS and Newton-CG
+from the same initial point. Every built-in uses the same optimizer and
+training loop for functions, custom models and MLPs. A bare vector has one
+block named `point`. To retain structure, pass a `Parameters` view or a model
+with a `Parameters parameters()` method to `make_problem(model, bowl)`.
+Capture a layout by value and bind `ConstParameters(layout, p)` inside a
+callback to read the candidate by name.
+
+```cpp
+Values start{2, -1};
+auto problem = make_problem(start, bowl);
+auto optimizer = make_adam().make();
+optimizer->initialize(problem);
+auto step = optimizer->advance(problem);
+auto steps = optimizer->properties().completed_steps;
+```
+
+`initialize` resets buffers and accepted observations. `advance` continues
+from that state. The high-level `minimize` and `train` calls initialize a new
+run, including when given a live instance. `OptimizationConfig` controls the
+iteration budget, tolerances, history, clipping and observer. The report uses
+the existing pre-update gradient norm and post-update loss convention.
+
+`make_problem(mlp, dataset, objective_config)` borrows a model and dataset and
+owns the configuration. Use `train(problem, spec_or_instance, training_config)`
+for batches or `auto full = problem.full_batch()` for manual steps. A full
+batch view owns a scratch model. Rebuild the problem if the architecture,
+activations or storage change. Evaluations of the same adapter are synchronous.
+Batch execution options still govern parallelism within a single evaluation.
+
+Callbacks must evaluate the supplied candidate, return finite values with the
+declared layout and leave accepted storage untouched. Declare nondeterministic
+or nonrepeatable evaluations using `deterministic` and `supports_reevaluation`.
+`capabilities()` reports support for gradient and curvature products,
+reevaluation, matrix blocks and regularization. Newton-CG requires the
+Hessian-vector callback before the first evaluation. MLPs also need the
+corresponding activation and regularizer derivatives. L-BFGS and Newton-CG
+require deterministic full batches. Their trial derivatives are unclipped.
+If a strict L-BFGS history direction achieves only sufficient decrease,
+the solver can retry from steepest descent. Each direction uses the configured
+trial budget. Only a strong-Wolfe acceptance can replace that history.
+
+For a custom general optimizer, pass `OptimizerTraits` to the protected
+`Optimizer` constructor and implement `step_problem(ProblemContext&)`.
+Override `reset_problem(const ParameterLayout&)` for persistent buffers.
+`context.accept(candidate, rate)` applies any proximal update, evaluates the
+loss and scatters the accepted point. Commit private buffers after success.
+See [the custom optimizer and model tests](tests/test_problem.cpp).
+MLP-only subclasses using either original override style remain usable through
+the existing optimizer specification and MLP training entry points.
 
 ## SGD and momentum
 
@@ -323,6 +642,121 @@ size and leaves the learning-rate key empty. Typed lookups return `nullptr`
 for an absent key. A pointer borrows from its properties snapshot. Copy the
 properties to keep that snapshot across later updates or reset.
 
+## Freezing and parameter groups
+
+The [group example](examples/groups.cpp) fits the last layer of an MLP.
+The same operations work on a named mathematical problem.
+
+```cpp
+using namespace nablanet;
+auto problem = make_problem(model, dataset, objective);
+problem.add_group_if("features", [](const ParameterInfo& p) { return p.layer == 0; });
+problem.freeze_group("features");
+auto& head = problem.add_group("head", {"layers.1.weights"});
+head.learning_rate_schedule = [](std::size_t i) { return 0.01 / (1.0 + 0.01*i); };
+head.weight_decay = 0.005;
+head.clipping.max_norm = 1.0;
+auto& bias = problem.add_group("bias", {"layers.1.biases"});
+bias.learning_rate = 0.001;
+bias.weight_decay = 0.0;
+
+auto optimizer = with_cautious(make_adamw()).make();
+TrainingConfig config;
+config.max_epochs = 5;
+config.gradient_clipping.global.max_norm = 2.0;
+auto report = train(problem, *optimizer, config);
+const auto* callback = optimizer->schedule("head", schedules::learning_rate);
+const auto& used = optimizer->properties().group("head");
+auto rate = used.current_step_size;
+auto decay = used.current_weight_decay;
+```
+
+### Selection and configuration
+
+- Freeze a block with `problem.parameters().freeze("layers.0.weights")`
+  or pass a list of names. `unfreeze` accepts the same selections. The
+  counts `total_count()`, `trainable_count()` and `frozen_count()` measure
+  scalar coordinates. Freeze flags belong to the borrowed parameter
+  collection, shared by copies, bound buffers and the training problem's
+  full-batch view. A fresh `parameters_of(model)` starts fully trainable.
+- Use `add_group(name, {"x", "y"})`, `add_group(name, ParameterKind::Biases)`
+  or `add_group_if(name, predicate)`. Membership is resolved once in layout
+  order. Use `freeze_group(name)` and `unfreeze_group(name)` between manual
+  steps or runs. Invalid names, empty selections, repeated names or members
+  and overlapping groups are errors, even for frozen members. The reserved
+  name `default` covers unassigned blocks on the live optimizer.
+- `problem.group(name)` exposes editable options. Initialization snapshots
+  them into `optimizer->group_configuration(name)`. Reinitialize after
+  configuration changes. Trainability can change between steps without
+  reinitializing. Keep the same model and storage throughout a run.
+- A group inherits each omitted coefficient. A group constant replaces the
+  global callback for that quantity. Supplying both a constant and a schedule
+  in one group is an error. Explicit AdamW decay overrides the inherited bias
+  exemption for that group. A group containing only exempt trainable biases
+  uses zero inherited decay. Mixed groups report the coefficient and
+  `decay_biases` policy separately.
+
+| Method | Group learning rate | Group momentum | Group decay | Freeze and clip |
+| --- | --- | --- | --- | --- |
+| Plain SGD, AdaGrad, RMSProp, Adam | Yes | No | No | Yes |
+| Classical or Nesterov SGD | Yes | Yes | No | Yes |
+| AdamW and CAdamW | Yes | No | Yes | Yes |
+| L-BFGS and Newton-CG | Shared line search | No | No | Yes |
+
+Each supported coefficient accepts a constant or a schedule. Validation uses
+the same ranges as the optimizer defaults. Unsupported combinations fail
+before the first evaluation. A custom general optimizer must opt into
+`supports_parameter_groups` in its live and specification traits and implement
+the corresponding update semantics using `context.group_for(block)`.
+Original MLP overrides can train directly, via a specification, or through
+`initialize` and `advance` on `training.full_batch()`. The adapter projects
+gradients, clips groups and restores frozen values on a private proposal.
+For first-order methods reporting a positive `effective_step_size`, a group
+rate multiplies the proposed displacement by the group-to-base rate ratio.
+Use `step_problem` for rate-dependent internal state, per-group momentum,
+decay or line searches. The adapter cannot roll back private callback state.
+
+### Execution and state
+
+1. Reduce the batch and include regularization once. The objective value still
+   includes the fixed coordinates. Project derivatives onto the trainable
+   coordinates before stopping, clipping or cautious masking. Curvature
+   products are restricted on both sides, giving `P H P v` for the diagonal
+   trainability projection `P`. No active parameters means no update.
+2. Apply global value clipping, group value and L2 limits, then global L2.
+   Named clipping and legacy layer-based clipping groups cannot both be active.
+   Accumulate before clipping. An accumulation or trial evaluation never
+   advances schedules. No separate microbatch accumulator is required by
+   this API.
+3. Evaluate each needed global schedule once and each active override once at
+   `completed_steps`, starting at zero. Fully frozen groups skip schedules.
+   Form directions and apply the cautious rule across trainable coordinates.
+   First-order buffers pause while frozen. Dampening and Adam bias correction
+   use each block's count of active updates. L-BFGS drops old secant pairs
+   on the first accepted update in a changed trainable subspace.
+4. Apply the step, decoupled decay and any proximal terms before publishing
+   the accepted state. Built-in L1 and elastic-net thresholding use each
+   block's rate. A coupled penalty can supply `metric_proximal_update`
+   on either `DifferentiableObjective` or `RegularizationTerm`. It receives
+   `(Values& candidate, std::span<const double> rates)` for one joint solve
+   in flat order. Rate zero means a fixed coordinate. A scalar callback
+   alone supports unequal rates or freezing only when explicitly marked
+   `separable_proximal`. It runs on separate copies for each active rate.
+5. Accepted parameters, buffers, coefficients and counts advance together.
+   Rejections and exceptions during a proposal preserve the previous accepted
+   state. Side effects in user callbacks cannot be rolled back. An observer
+   throwing after acceptance leaves that step committed.
+
+`optimizer->schedule(name, key)` borrows the actual override or inherited
+callable without invoking it. A constant or inactive option returns
+`nullptr`. Unknown names throw. Reacquire pointers after reset or initialization.
+`properties().groups()` and `properties().group(name)` report the last
+accepted values. They are empty before acceptance, and a fully frozen group
+has no effective coefficients. Copy properties to keep a snapshot. If active
+groups differ in a coefficient, its optimizer-wide optional is empty. This
+also applies to step-size history. Wolfe methods report their accepted
+multiplier without a learning-rate callback.
+
 ## Clipping and cautious updates
 
 Clipping bounds the batch gradient. Cautious masking acts later, on the
@@ -351,17 +785,17 @@ Each update uses this order.
 
 1. Accumulate the samples in the selected batch, average their data gradients,
    and add the objective's regularization gradient once. Gradient-tolerance
-   stopping uses the L2 norm at this point.
+   stopping uses the L2 norm of the trainable coordinates at this point.
 2. Clamp each coordinate to the global absolute-value limit. Within each group,
    apply its value limit, then rescale all its coordinates together to satisfy
-   its L2 bound. Apply the global L2 bound last, across every weight and bias.
+   its L2 bound. Apply the global L2 bound last, across trainable coordinates.
 3. The optimizer uses the transformed gradient to construct its direction,
    including any momentum, moments, preconditioning, or Newton-CG solve.
    If cautious mode is enabled, mask the direction before selecting or applying
    the step size. The optimizer commits its pending state on an accepted update.
 4. Apply the scaled direction. AdamW applies decoupled decay to the resulting
-   weights and, if configured, biases. The trainer then applies any proximal
-   regularizer once using the accepted step size and records the resulting loss.
+   weights and, if configured, biases. Proximal regularizers then use the
+   applicable step sizes and the trainer records the resulting loss.
 
 A group can combine weight and bias blocks from several zero-indexed layers.
 Blocks must be disjoint. Unlisted blocks receive the global limits. An omitted
@@ -372,10 +806,10 @@ finite and nonnegative. For a manually accumulated gradient, call
 The cautious rule keeps coordinates where a proposed move strictly descends
 along the current gradient coordinate. For a direction subtracted from the
 parameters, the signs must agree. A zero gradient or direction is inactive.
-Survivors are multiplied by `N / (active + epsilon)`, counting all weights
-and biases together. The positive `epsilon` defaults to `1.0`. This scales
+Survivors are multiplied by `N / (active + epsilon)`, counting all trainable
+coordinates together. The positive `epsilon` defaults to `1.0`. This scales
 even a fully active direction by `N / (N + epsilon)`. With zero survivors,
-the direction is zero. Momentum and moments still use every clipped gradient
+the direction is zero. Momentum and moments still use every clipped trainable
 coordinate. Decay and proximal terms can still move a masked coordinate.
 `make_cadamw()` retains its name, options, and behavior and uses this same rule.
 
@@ -397,8 +831,8 @@ A raw norm larger than a `double` can represent is reported as positive infinity
 | How many updates succeeded, and which sizes were used? | `instance->properties().completed_steps`, `report.step_sizes` |
 
 The step size is the last accepted scheduled rate or line-search multiplier.
-It is empty before the first update, after reset, and when the last accepted
-custom step supplied no size. Failed attempts preserve the previous accepted
+It is empty before the first update, after reset, when group rates differ,
+or when the last accepted custom step supplied no size. Failed attempts preserve the previous accepted
 state. Queries never call a schedule. The report keeps the latest properties
 even when `record_history` is off. With history enabled, it stores one optional
 size per accepted step.
@@ -491,4 +925,5 @@ Each release must update `VERSION` and `CHANGELOG.md`, pass the CTest suite,
 verify the installed CMake consumer, and pass `conan create .` for the
 supported configurations.
 
-See [LICENSE.txt](LICENSE.txt) for the MIT license.
+The [MIT license](LICENSE.txt) covers the code. The two bundled UCI tables
+are [licensed separately under CC BY 4.0](DATASET_CREDITS.md).

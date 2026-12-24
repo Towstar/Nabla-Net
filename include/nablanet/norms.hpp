@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mlp.hpp"
+#include "parameters.hpp"
 
 #include <functional>
 #include <string>
@@ -27,6 +27,12 @@ void validate_norm_function(const NormFunction& norm);
 /// the callback. Invalid inputs and negative/NaN results throw invalid_argument;
 /// positive infinite results throw overflow_error. Callback exceptions propagate.
 double vector_norm(const Values& values, const NormFunction& norm);
+
+/// Custom norms consume one owned vector in layout order.
+template<class T>
+double parameter_norm(const BasicParameters<T>& parameters, const NormFunction& norm) {
+    return vector_norm(parameters.flatten(), norm);
+}
 
 /// Validates the network, then evaluates one vector containing each layer's
 /// weights followed by its biases (if selected), in stored order.

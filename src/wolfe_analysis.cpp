@@ -1,5 +1,6 @@
 // Wolfe line-search and direction-analysis implementation.
 #include "detail/validation.hpp"
+#include "detail/problem.hpp"
 #include "detail/wolfe_analysis.hpp"
 #include "detail/execution.hpp"
 
@@ -347,83 +348,97 @@ LineSearchResult backtracking_wolfe_stepsize(
         throw std::invalid_argument("Wolfe line search requires a downhill direction.");
     }
 
-    const double initial_slope =
-        network_vector_dot(current_gradient, direction);
-    double step_size = parameters.maximum_step;
+    auto model = current_network;
+    auto p = parameters_of(model);
+    auto problem = detail::batch_problem(p, model, batch, objective, execution);
+    const auto point = p.flatten();
+    const auto gradient = parameters_of(model, current_gradient).flatten();
+    const ProblemContext context{problem, point, current_loss, gradient, nullptr, {}, {}, &model};
+    return detail::search(context, parameters_of(model, direction).flatten(), parameters);
+}
 
+double detail::dot(const ParameterLayout& layout, const Values& left, const Values& right) {
+    require_size(left.size(), layout.total_count(), "Dot product");
+    require_size(right.size(), left.size(), "Dot product");
+    // Match the MLP reduction order, even when the vectors have been flattened.
+    double sum = 0;
+    for (const auto& block : layout) {
+        double part = 0;
+        for (std::size_t i = block.offset; i < block.offset + block.size; ++i)
+            part += left[i] * right[i];
+        require_finite(part, "Block dot product");
+        sum += part;
+        require_finite<std::overflow_error>(sum, "Dot product");
+    }
+    return sum;
+}
+
+bool detail::downhill(const Values& gradient, const Values& direction, double minimum_cosine) {
+    require_size(gradient.size(), direction.size(), "Direction");
+    double gs = 0, ds = 0;
+    for (std::size_t i = 0; i < gradient.size(); ++i) {
+        gs = std::max(gs, std::abs(gradient[i]));
+        ds = std::max(ds, std::abs(direction[i]));
+    }
+    if (gs == 0 || ds == 0) return false;
+    double gd = 0, gg = 0, dd = 0;
+    for (std::size_t i = 0; i < gradient.size(); ++i) {
+        const double g = gradient[i] / gs, d = direction[i] / ds;
+        gd += g * d;
+        gg += g * g;
+        dd += d * d;
+    }
+    return std::clamp(-gd / std::sqrt(gg * dd), -1.0, 1.0) > minimum_cosine;
+}
+
+LineSearchResult detail::search(const ProblemContext& context, const Values& direction,
+                                const WolfeParameters& options) {
+    const auto& problem = context.problem;
+    const auto& derivative = context.objective_gradient();
+    if (!downhill(derivative, direction, options.minimum_downhill_cosine))
+        throw std::invalid_argument("Wolfe line search requires a downhill direction.");
+
+    const double initial = dot(problem.layout(), derivative, direction);
     LineSearchResult result;
-    result.status = LineSearchStatus::Failed;
-    result.selected_loss = current_loss;
-    result.initial_directional_derivative = initial_slope;
-    result.selected_directional_derivative = initial_slope;
-    result.selected_network = current_network;
-    result.selected_gradient = current_gradient;
-
-    bool have_fallback = false;
-    WolfeEvaluation fallback;
-
-    for (std::size_t trial = 0;
-         trial < parameters.maximum_trials;
-         ++trial) {
-        const WolfeEvaluation evaluation =
-            evaluate_wolfe_candidate(
-                current_network,
-                batch,
-                current_loss,
-                current_gradient,
-                direction,
-                step_size,
-                parameters,
-                objective,
-                execution
-            );
-
-        result.history.push_back({
-            evaluation.step_size,
-            evaluation.candidate_loss,
-            evaluation.candidate_directional_derivative,
-            evaluation.sufficient_decrease,
-            evaluation.strong_curvature
-        });
-
-        if (satisfies_strong_wolfe(evaluation)) {
-            result.status = LineSearchStatus::StrongWolfeSatisfied;
-            result.step_size = evaluation.step_size;
-            result.selected_loss = evaluation.candidate_loss;
-            result.initial_directional_derivative =
-                evaluation.initial_directional_derivative;
-            result.selected_directional_derivative =
-                evaluation.candidate_directional_derivative;
-            result.selected_network = evaluation.candidate_network;
-            result.selected_gradient = evaluation.candidate_gradient;
-            return result;
+    result.initial_directional_derivative = initial;
+    result.selected_directional_derivative = initial;
+    result.selected_loss = context.current_loss;
+    double step = options.maximum_step;
+    Values candidate(context.point.size());
+    for (std::size_t trial = 0; trial < options.maximum_trials && step > 0; ++trial) {
+        for (const auto& block : problem.layout())
+            for (std::size_t i = block.offset; i < block.offset + block.size; ++i)
+                candidate[i] = block.trainable ? context.point[i] + step * direction[i] : context.point[i];
+        require_finite<std::overflow_error>(candidate, "Trial point");
+        const double loss = problem.value(candidate);
+        auto gradient = problem.gradient(candidate);
+        const double slope = dot(problem.layout(), gradient, direction);
+        const bool decrease = satisfies_sufficient_decrease(loss, context.current_loss, step,
+                                                           initial, options.sufficient_decrease);
+        const bool curvature = satisfies_strong_curvature(slope, initial, options.curvature);
+        result.history.push_back({step, loss, slope, decrease, curvature});
+        if (decrease && (curvature || result.status == LineSearchStatus::Failed)) {
+            result.status = curvature ? LineSearchStatus::StrongWolfeSatisfied
+                                      : LineSearchStatus::SufficientDecreaseFallback;
+            result.step_size = step;
+            result.selected_loss = loss;
+            result.selected_directional_derivative = slope;
+            result.selected_point = candidate;
+            result.selected_derivative = std::move(gradient);
+            if (curvature) break;
         }
-
-        if (evaluation.sufficient_decrease && !have_fallback) {
-            fallback = evaluation;
-            have_fallback = true;
-        }
-
-        if (trial + 1 < parameters.maximum_trials) {
-            step_size *= parameters.shrink_factor;
-            if (!std::isfinite(step_size) || step_size <= 0.0) {
-                break;
-            }
-        }
+        step *= options.shrink_factor;
     }
-
-    if (have_fallback) {
-        result.status = LineSearchStatus::SufficientDecreaseFallback;
-        result.step_size = fallback.step_size;
-        result.selected_loss = fallback.candidate_loss;
-        result.initial_directional_derivative =
-            fallback.initial_directional_derivative;
-        result.selected_directional_derivative =
-            fallback.candidate_directional_derivative;
-        result.selected_network = fallback.candidate_network;
-        result.selected_gradient = fallback.candidate_gradient;
+    if (result.status == LineSearchStatus::Failed) {
+        result.selected_point = context.point;
+        result.selected_derivative = derivative;
     }
-
+    if (context.report_model) {
+        result.selected_network = *context.report_model;
+        parameters_of(result.selected_network).unflatten(result.selected_point);
+        result.selected_gradient = make_zero_gradients_like(result.selected_network);
+        parameters_of(result.selected_network, result.selected_gradient).unflatten(result.selected_derivative);
+    }
     return result;
 }
 

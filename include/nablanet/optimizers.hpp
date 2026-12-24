@@ -14,6 +14,7 @@
 
 #include "gradient_transforms.hpp"
 #include "objective_functions.hpp"
+#include "problem.hpp"
 #include "schedules.hpp"
 
 namespace nablanet {
@@ -42,6 +43,9 @@ struct OptimizerProperties {
     std::optional<double> current_momentum{};
     std::optional<double> current_weight_decay{};
     detail::AdditionalScheduleValues additional_schedule_values{};
+    std::vector<GroupProperties> group_values{};
+    std::span<const GroupProperties> groups() const noexcept { return group_values; }
+    const GroupProperties& group(std::string_view name) const;
 
     /// Borrow a reported value from this snapshot. Missing values return nullptr.
     template<class Tag, class Signature>
@@ -83,6 +87,70 @@ struct OptimizerContext {
         return unclipped_gradient ? *unclipped_gradient : current_gradient;
     }
 };
+
+/// Objective evaluations performed by step() after receiving the current loss
+/// and gradient. LineSearch uses trial evaluations to select an update.
+enum class ObjectiveReevaluation { None, PostUpdateLoss, LineSearch };
+
+/// Method requirements and optional features, independent of the options
+/// chosen for a particular run. Batching and proximal support are on the spec.
+struct OptimizerTraits {
+    bool requires_gradients{true};
+    ObjectiveReevaluation objective_reevaluation{ObjectiveReevaluation::None};
+    bool requires_matrix_parameters{};
+    bool requires_curvature_products{};
+    bool requires_smooth_regularizers{};
+    bool supports_learning_rate_schedule{};
+    bool supports_classical_momentum{};
+    bool supports_nesterov_momentum{};
+    bool supports_dampening{};
+    bool supports_decoupled_weight_decay{};
+    bool supports_cautious_masking{};
+    BatchModeSupport batch_modes{};
+    bool supports_momentum_schedule{};
+    bool supports_weight_decay_schedule{};
+    bool supports_parameter_groups{};
+
+    bool requires_objective_reevaluation() const noexcept {
+        return objective_reevaluation != ObjectiveReevaluation::None;
+    }
+
+    bool requires_trial_evaluations() const noexcept {
+        return objective_reevaluation == ObjectiveReevaluation::LineSearch;
+    }
+};
+
+/// Borrowed for one optimizer attempt. All vectors follow problem.layout().
+/// The gradient may be clipped. Use objective_gradient() for line search.
+struct ProblemContext {
+    OptimizationProblem& problem;
+    const Values& point;
+    double current_loss;
+    const Values& current_gradient;
+    const Values* unclipped_gradient{};
+    std::optional<BatchMode> batch_mode{};
+    std::optional<std::size_t> batch_size{};
+    const MLP* report_model{};
+
+    // Filled by the optimizer for one attempt. Indices follow layout order.
+    std::span<const GroupProperties> groups{};
+    std::span<const std::size_t> membership{};
+    std::span<const std::size_t> active_steps{};
+    bool mask_changed{};
+
+    const GroupProperties& group_for(std::size_t block) const {
+        if (block >= membership.size()) throw std::out_of_range("No such parameter block.");
+        return groups[membership[block]];
+    }
+
+    const Values& objective_gradient() const noexcept {
+        return unclipped_gradient ? *unclipped_gradient : current_gradient;
+    }
+    /// Evaluate before committing the candidate. Publish private buffers only after success.
+    TrainingStepResult accept(Values candidate, double step_size) const;
+};
+
+enum class MomentumMode { None, Classical, Nesterov };
 
 class Optimizer;
 
@@ -138,6 +206,37 @@ public:
 
     const OptimizerProperties& properties() const noexcept { return properties_; }
 
+    /// General problem entry points keep pointers to the original step/reset unambiguous.
+    bool supports_problems() const noexcept { return traits_.has_value(); }
+    const OptimizerTraits& traits() const;
+    OptimizerRequirement requirement() const noexcept { return requirement_; }
+    bool supports_proximal() const noexcept { return proximal_; }
+    void initialize(OptimizationProblem& problem);
+    TrainingStepResult advance(OptimizationProblem& problem, const ClipLimits& clipping = {});
+    TrainingStepResult apply(ProblemContext& context);
+
+    /// Configuration is snapshotted at initialization. Group callback pointers
+    /// remain valid until the next successful reset or initialization.
+    std::span<const ParameterGroup> group_configurations() const noexcept { return groups_; }
+    const ParameterGroup& group_configuration(std::string_view name) const;
+    template<class Tag, class Signature>
+    [[nodiscard]] const std::function<Signature>* schedule(
+            std::string_view name, ScheduleKey<Tag, Signature> key) const {
+        const auto& group = group_configuration(name);
+        if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::LearningRateTag>>) {
+            if (group.learning_rate) return nullptr;
+            if (group.learning_rate_schedule) return &group.learning_rate_schedule;
+        } else if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::MomentumTag>>) {
+            if (group.momentum) return nullptr;
+            if (group.momentum_schedule) return &group.momentum_schedule;
+        } else if constexpr (std::is_same_v<decltype(key), ScheduleKey<schedules::WeightDecayTag>>) {
+            if (group.weight_decay) return nullptr;
+            if (group.weight_decay_schedule) return &group.weight_decay_schedule;
+            if (bias_only(group) && !group_defaults().decay_biases) return nullptr;
+        }
+        return schedule(key);
+    }
+
     /// Borrows the live callback without evaluating it. A missing or inactive
     /// schedule returns nullptr. Built-in references remain valid across reset.
     template<class Tag, class Signature>
@@ -148,10 +247,31 @@ public:
     }
 
 protected:
-    /// Implement algorithm-specific state and updates here. During step_impl,
-    /// properties().completed_steps is the zero-based index of this attempt.
-    using detail::OptimizerHooks::reset_impl;
-    using detail::OptimizerHooks::step_impl;
+    // The MLP bridge applies proximal updates outside the custom callback.
+    Optimizer() : proximal_(true) {}
+    explicit Optimizer(OptimizerTraits traits, bool supports_proximal = false,
+                       OptimizerRequirement requirement = OptimizerRequirement::MiniBatchCompatible)
+        : traits_(traits), requirement_(requirement), proximal_(supports_proximal) {}
+
+    /// General subclasses pass traits to the constructor and override these hooks.
+    struct GroupDefaults {
+        MomentumMode mode{MomentumMode::None};
+        double momentum{};
+        std::optional<double> weight_decay{};
+        bool decay_biases{};
+    };
+    virtual GroupDefaults group_defaults() const noexcept { return {}; }
+
+    /// Stateless legacy MLP calls may step before an explicit reset.
+    virtual bool requires_buffers() const noexcept { return false; }
+    virtual void reset_problem(const ParameterLayout&) {}
+    virtual TrainingStepResult step_problem(ProblemContext&);
+
+    void reset_impl(const MLP& network) override;
+    TrainingStepResult step_impl(OptimizerContext& context) override;
+
+    void mask_direction(Values& direction, const ProblemContext& context,
+                        DirectionConvention convention = DirectionConvention::Subtract) const;
 
     /// Match each active key with the same stored callable used for updates.
     virtual void query_schedules(ScheduleQuery&) const noexcept {}
@@ -166,42 +286,27 @@ protected:
 private:
     friend class detail::OptimizerCalls;
     friend struct detail::CautiousFactory;
+    void reset_mlp(OptimizationProblem& problem);
+    void configure(ParameterLayout layout, const std::deque<ParameterGroup>& groups);
+    bool bias_only(const ParameterGroup& group) const;
+    TrainingStepResult grouped_step(ProblemContext& context);
+    TrainingStepResult perform(ProblemContext& context);
+    void clear_observations();
+    void publish(const TrainingStepResult& result, std::optional<BatchMode> mode,
+                 std::optional<std::size_t> batch_size);
+    std::optional<OptimizerTraits> traits_;
+    OptimizerRequirement requirement_{OptimizerRequirement::MiniBatchCompatible};
+    bool proximal_{};
+    std::optional<ParameterLayout> layout_;
+    std::vector<ParameterGroup> groups_;
+    std::vector<std::size_t> membership_;
+    std::vector<std::size_t> active_steps_;
+    std::vector<bool> last_trainable_;
     OptimizerProperties properties_{};
 };
 
 // stores a function that creates a new optimizer instance
 using OptimizerFactory = std::function<std::unique_ptr<Optimizer>()>;
-
-/// Objective evaluations performed by step() after receiving the current loss
-/// and gradient. LineSearch uses trial evaluations to select an update.
-enum class ObjectiveReevaluation { None, PostUpdateLoss, LineSearch };
-
-/// Method requirements and optional features, independent of the options
-/// chosen for a particular run. Batching and proximal support are on the spec.
-struct OptimizerTraits {
-    bool requires_gradients{true};
-    ObjectiveReevaluation objective_reevaluation{ObjectiveReevaluation::None};
-    bool requires_matrix_parameters{};
-    bool requires_curvature_products{};
-    bool requires_smooth_regularizers{};
-    bool supports_learning_rate_schedule{};
-    bool supports_classical_momentum{};
-    bool supports_nesterov_momentum{};
-    bool supports_dampening{};
-    bool supports_decoupled_weight_decay{};
-    bool supports_cautious_masking{};
-    BatchModeSupport batch_modes{};
-    bool supports_momentum_schedule{};
-    bool supports_weight_decay_schedule{};
-
-    bool requires_objective_reevaluation() const noexcept {
-        return objective_reevaluation != ObjectiveReevaluation::None;
-    }
-
-    bool requires_trial_evaluations() const noexcept {
-        return objective_reevaluation == ObjectiveReevaluation::LineSearch;
-    }
-};
 
 namespace detail {
 // Only cautious specs need to set a policy on the freshly created optimizer.
@@ -269,8 +374,6 @@ struct OptimizerSpec {
 
 /// Returns a copy with cautious masking enabled. The original spec is unaffected.
 OptimizerSpec with_cautious(OptimizerSpec optimizer, double epsilon = 1.0);
-
-enum class MomentumMode { None, Classical, Nesterov };
 
 /// With momentum, the first buffer is the full gradient. Subsequent buffers
 /// are momentum * previous + (1 - dampening) * gradient. Classical SGD uses
@@ -495,6 +598,26 @@ enum class TrainingStopReason {
 };
 
 class TrainingObserver;
+struct TrainingReport;
+
+/// Epochs are numbered from one. The last batch can have fewer samples.
+struct EpochInfo {
+    std::size_t epoch{};
+    std::optional<std::size_t> max_epochs{};
+    std::size_t sample_count{};
+    std::size_t steps_per_epoch{};
+};
+
+/// Only complete passes produce a report. Loss is the sample-weighted mean
+/// of accepted post-update batch losses, including any regularization.
+struct EpochReport {
+    std::size_t epoch{};
+    std::optional<std::size_t> max_epochs{};
+    std::size_t sample_count{};
+    std::size_t steps{};
+    double average_loss{};
+    OptimizerProperties optimizer_properties{};
+};
 
 /// <summary>
 /// <para>BatchMode : FullBatch, MiniBatch, or Stochastic</para>
@@ -528,6 +651,15 @@ struct TrainingConfig {
     GradientClipping gradient_clipping{};
     // Optional, borrowed for the synchronous duration of train(). See train.hpp.
     TrainingObserver* observer{};
+    // One switch gates both the borrowed observer and all six direct hooks.
+    bool observer_enabled{true};
+    // Optional callbacks run after the corresponding observer method.
+    std::function<void()> on_training_begin{};
+    std::function<void(const EpochInfo&)> on_epoch_begin{};
+    std::function<void(const OptimizerProperties&)> on_step_begin{};
+    std::function<void(const TrainingStepResult&)> on_step_end{};
+    std::function<void(const EpochReport&)> on_epoch_end{};
+    std::function<void(const TrainingReport&)> on_training_end{};
 };
 
 /// <summary>
