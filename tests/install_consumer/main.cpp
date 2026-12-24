@@ -70,7 +70,11 @@ int main()
     StepCounter counter;
     nablanet::TrainingConfig config;
     config.observer = &counter;
+    std::size_t epochs = 0;
+    config.on_epoch_end = [&](const nablanet::EpochReport& epoch) { epochs = epoch.epoch; };
     const auto report = nablanet::train(training_network, batch, nablanet::make_momentum_sgd({.momentum = 0.75}), config, objective);
+    const auto scores = nablanet::evaluate(training_network, batch, {nablanet::Metrics::MSE});
+    if (epochs != 1 || scores.get(nablanet::Metrics::MSE) != report.final_loss) return 1;
     const auto& state = report.optimizer_properties;
     const auto existing = nablanet::make_custom_optimizer("Existing",
         nablanet::OptimizerRequirement::MiniBatchCompatible,

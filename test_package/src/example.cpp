@@ -27,5 +27,15 @@ int main()
     nablanet::Parameters p(nablanet::ParameterLayout({{"x", {}}}), point);
     p.freeze("x");
     if (p.frozen_count() != 1) return 1;
+    auto model = nablanet::make_zero_network({1, 1});
+    const nablanet::Dataset rows{{{1}, {1}}};
+    auto problem = nablanet::make_problem(model, rows,
+        nablanet::make_objective_config(nablanet::make_mean_squared_error_objective()));
+    nablanet::TrainingConfig config;
+    bool observed = false;
+    config.on_epoch_end = [&](const nablanet::EpochReport& e) { observed = e.epoch == 1; };
+    nablanet::train(problem, nablanet::make_sgd(), config);
+    auto scores = nablanet::evaluate(problem, rows, nablanet::Metrics::Regression);
+    if (!observed || scores.get(nablanet::Metrics::MSE) != scores.loss.value()) return 1;
     return nablanet::parameters_of(network).total_count() == 2 && objective.sample_loss ? 0 : 1;
 }

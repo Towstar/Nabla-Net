@@ -36,20 +36,11 @@ int main() {
                           .max_epochs = 3, .shuffle = true, .shuffle_seed = 42};
     train(model, training, make_adam(), config, make_objective_config(make_mean_squared_error_objective()));
 
-    auto evaluate = [&](const char* name, const Dataset& rows) {
-        double squared = 0, absolute = 0;
-        for (const auto& row : rows) {
-            auto x = row.input;
-            inputs.transform(x);
-            const double output = forward_pass(model, x).activations.back()[0];
-            const double error = targets.original(output)-row.target[0];
-            squared += error*error;
-            absolute += std::abs(error);
-        }
-        std::cout << name << " n=" << rows.size() << " RMSE " << std::sqrt(squared/rows.size())
-                  << " MW, MAE " << absolute/rows.size() << " MW\n";
+    auto predict_mw = [&](Values x) {
+        inputs.transform(x);
+        return Values{targets.original(forward_pass(model, x).activations.back()[0])};
     };
     std::cout << "Training n=" << training.size() << '\n';
-    evaluate("Validation", validation);
-    evaluate("Test", test);
+    evaluate(predict_mw, validation, {Metrics::RMSE, Metrics::MAE}).print("Validation (MW)");
+    evaluate(predict_mw, test, {Metrics::RMSE, Metrics::MAE}).print("Test (MW)");
 }

@@ -7,13 +7,45 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ostream>
 #include <random>
 #include <stdexcept>
 #include <utility>
 
 namespace nablanet {
 
+std::function<void(const EpochReport&)> epoch_logger(EpochFormatter formatter, std::ostream& stream,
+                                                    std::size_t every) {
+    detail::require_positive_count(every, "Epoch logging interval");
+    if (!formatter) throw std::invalid_argument("Missing epoch formatter.");
+    return [formatter = std::move(formatter), &stream, every](const EpochReport& epoch) {
+        if (epoch.epoch % every == 0 || epoch.max_epochs == epoch.epoch)
+            formatter(stream, epoch);
+    };
+}
+
+std::function<void(const EpochReport&)> epoch_logger(std::ostream& stream, std::size_t every) {
+    return epoch_logger([](std::ostream& out, const EpochReport& epoch) {
+        out << "Epoch " << epoch.epoch;
+        if (epoch.max_epochs) out << '/' << *epoch.max_epochs;
+        out << "  mean loss=" << epoch.average_loss;
+        for (const auto& group : epoch.optimizer_properties.groups()) {
+            if (group.trainable_count == 0) continue;
+            out << "  " << group.name();
+            if (group.current_step_size) out << " lr=" << *group.current_step_size;
+            if (group.current_weight_decay) out << " decay=" << *group.current_weight_decay;
+        }
+        out << '\n';
+    }, stream, every);
+}
+
 namespace {
+void notify(const TrainingConfig& config, auto method, const auto& callback, const auto&... args) {
+    if (!config.observer_enabled) return;
+    if (config.observer) std::invoke(method, config.observer, args...);
+    if (callback) callback(args...);
+}
+
 void validate_batch_mode(const TrainingConfig& config, const OptimizerTraits& traits,
                          OptimizerRequirement requirement) {
     if (requirement == OptimizerRequirement::DeterministicFullBatch &&
@@ -42,8 +74,15 @@ TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* trai
     const bool clipping = config.gradient_clipping.enabled() || detail::group_clipping(groups);
     const auto size = training ? training->dataset().size() : 1;
     const auto batch_size = get_effective_batch_size(config, size);
+    const bool report_epochs = training && config.observer_enabled && (config.observer || config.on_epoch_end);
+    const auto epoch_steps = 1 + (size - 1) / batch_size;
     std::mt19937 engine(config.shuffle_seed);
     for (;;) {
+        double average_loss = 0.0;
+        if (training) {
+            const EpochInfo info{report.epochs_completed + 1, config.max_epochs, size, epoch_steps};
+            notify(config, &TrainingObserver::on_epoch_begin, config.on_epoch_begin, info);
+        }
         const auto order = config.shuffle ? make_epoch_order(size, config, engine) : std::vector<std::size_t>{};
         for (std::size_t begin = 0; begin < size; begin += batch_size) {
             const auto count = std::min(batch_size, size - begin);
@@ -87,12 +126,12 @@ TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* trai
             ProblemContext context{problem, point, current_loss, gradient, clipping ? &raw : nullptr,
                                    config.batch_mode, training ? std::optional{count} : std::nullopt,
                                    training ? &training->model() : nullptr};
-            if (config.observer) config.observer->on_step_begin(report.optimizer_properties);
+            notify(config, &TrainingObserver::on_step_begin, config.on_step_begin, report.optimizer_properties);
             const auto step = optimizer.apply(context);
             report.final_loss = step.new_loss;
             report.final_gradient_norm = clipping ? norm : step.gradient_norm;
             report.final_parameter_change = maximum_change(point, problem.parameters());
-            if (config.observer) config.observer->on_step_end(step);
+            notify(config, &TrainingObserver::on_step_end, config.on_step_end, step);
             if (!step.updated) return TrainingStopReason::OptimizerStopped;
 
             report.optimizer_properties = optimizer.properties();
@@ -103,7 +142,16 @@ TrainingStopReason run_training(OptimizationProblem& full, TrainingProblem* trai
                 report.parameter_changes.push_back(report.final_parameter_change);
                 report.step_sizes.push_back(step.effective_step_size);
             }
-            if (end == size) ++report.epochs_completed;
+            if (report_epochs)
+                average_loss = std::lerp(average_loss, step.new_loss, static_cast<double>(count) / end);
+            if (end == size) {
+                ++report.epochs_completed;
+                if (report_epochs) {
+                    const EpochReport epoch{report.epochs_completed, config.max_epochs, size,
+                                            epoch_steps, average_loss, report.optimizer_properties};
+                    notify(config, &TrainingObserver::on_epoch_end, config.on_epoch_end, epoch);
+                }
+            }
             if (config.parameter_change_tolerance && report.final_parameter_change <= *config.parameter_change_tolerance)
                 return TrainingStopReason::ParameterChangeTolerance;
             if (config.max_iterations && report.steps >= *config.max_iterations)
@@ -142,10 +190,10 @@ TrainingReport run(OptimizationProblem& full, TrainingProblem* training, Optimiz
     report.optimizer_name = spec ? spec->name : optimizer.name();
     report.optimizer_properties = optimizer.properties();
     report.optimizer_properties.batch_mode = config.batch_mode;
-    if (config.observer) config.observer->on_training_begin();
+    notify(config, &TrainingObserver::on_training_begin, config.on_training_begin);
     report.stop_reason = run_training(full, training, optimizer, config, report);
     report.completed = true;
-    if (config.observer) config.observer->on_training_end(report);
+    notify(config, &TrainingObserver::on_training_end, config.on_training_end, report);
     return report;
 }
 

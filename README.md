@@ -204,6 +204,153 @@ symbols live in `namespace nablanet`:
 const nablanet::MLP network = nablanet::make_mlp({2, 3, 1}, 7);
 ```
 
+## Training events and evaluation
+
+For a classification problem with one-hot training targets, pass your existing
+model and dataset to `make_problem`. The [letter example](examples/letter_recognition.cpp)
+also shows how to prepare the inputs and evaluate the original integer labels.
+
+```cpp
+using namespace nablanet;
+auto problem = make_problem(model, training,
+    make_objective_config(make_softmax_cross_entropy_objective()));
+
+TrainingConfig config;
+config.batch_mode = BatchMode::MiniBatch;
+config.batch_size = 128;
+config.max_epochs = 20;
+config.shuffle = true;
+config.shuffle_seed = 42;
+config.on_epoch_end = epoch_logger(std::cout);
+
+const auto training_report = train(problem, make_adamw(), config);
+const auto scores = evaluate(problem, test, Metrics::MulticlassClassification);
+scores.print("Test");
+const double accuracy = scores.get(Metrics::Accuracy); // Fraction in [0, 1]
+```
+
+### Callbacks and observers
+
+Observation is enabled by default and silent until you register a callback
+or observer. Set `config.observer_enabled = false` to silence both for a run
+without clearing them or changing `record_history`. The logger prints the
+sample-weighted mean of accepted post-update batch losses and the last
+accepted rate and decay for each active group. Use `epoch_logger(std::cout, 5)`
+to print every fifth epoch and the configured final epoch.
+
+For custom output, pass a formatter first. It receives the selected stream
+and the complete epoch report. This example prints CSV rows for the epoch,
+total accepted steps and mean loss.
+
+```cpp
+auto csv = [](std::ostream& out, const nablanet::EpochReport& epoch) {
+    out << epoch.epoch << ','
+        << epoch.optimizer_properties.completed_steps << ','
+        << epoch.average_loss << '\n';
+};
+config.on_epoch_end = nablanet::epoch_logger(csv, std::cout, 5);
+```
+
+Both overloads default to every epoch and always include the configured
+final epoch. The formatter supplies its own separators and line ending.
+You can use a lambda, a function or a named `nablanet::EpochFormatter`.
+The logger stores the callable by value and borrows the stream. Keep the
+stream and any referenced captures alive through training.
+
+```cpp
+config.on_step_end = [](const TrainingStepResult& step) {
+    if (step.updated) std::cout << step.new_loss << '\n';
+};
+
+// Replace the logger with validation at each completed epoch.
+// Reserve the test set for final evaluation.
+config.on_epoch_end = [&](const EpochReport& epoch) {
+    const auto scores = evaluate(problem, validation, {Metrics::Accuracy});
+    std::cout << epoch.epoch << "  " << epoch.average_loss
+              << "  validation accuracy " << scores.get(Metrics::Accuracy) << '\n';
+};
+```
+
+| TrainingConfig hook | Argument | When it runs |
+|---|---|---|
+| `on_training_begin` | None | After validation and optimizer initialization |
+| `on_epoch_begin` | `const EpochInfo&` | Before each dataset pass, numbered from 1 |
+| `on_step_begin` | `const OptimizerProperties&` | Just before an optimizer attempt |
+| `on_step_end` | `const TrainingStepResult&` | After each attempt, including rejections |
+| `on_epoch_end` | `const EpochReport&` | After the final accepted batch in a pass |
+| `on_training_end` | `const TrainingReport&` | At normal completion, including early stops |
+
+`EpochReport::average_loss` uses each batch's size, so a short final batch has
+proportionally less influence. Use `evaluate` to measure the whole dataset at
+one fixed set of parameters. A partial epoch produces no end event.
+`minimize` has no dataset passes and emits no epoch events.
+
+Existing `TrainingObserver` subclasses can override the same six events.
+Set `config.observer = &observer` to use one. When both are registered the
+virtual method runs first, followed by the direct callback. Both run
+synchronously on the caller thread. Keep referenced streams, observers and
+captures alive through training. Exceptions propagate, and accepted updates
+remain committed. Rebuild apps and the library together after upgrading.
+
+### Evaluation and custom metrics
+
+```cpp
+EvaluationConfig evaluation{
+    .metrics = {Metrics::Accuracy, Metrics::Precision, Metrics::Recall,
+                Metrics::F1, Metrics::ConfusionMatrix, make_top_k_accuracy(5)},
+    .batch_size = 128,
+    .include_loss = true,
+    .include_regularization = false,
+    .store_predictions = false,
+    .execution = {.max_workers = 4}
+};
+auto report = evaluate(problem, test, evaluation);
+std::cout << report << '\n';
+const auto& counts = report.confusion_matrix; // [actual][predicted]
+```
+
+- `evaluate(problem, rows)` returns the mean data loss. All metrics share
+  the same forward pass per row. Scores and optional stored predictions use
+  the objective's input domain, for example logits for cross-entropy or
+  activated outputs for mean squared error. Regularization is opt-in and
+  added once. `evaluate(model, rows, {Metrics::Accuracy})` uses the MLP's
+  activated outputs with no implicit loss.
+- `Metrics::MulticlassClassification` selects accuracy, precision, recall and
+  F1. When a classification metric is selected, evaluation accepts one-hot
+  targets or integer class IDs. For loss computation it expands multiclass
+  IDs and uses the positive-class entry of a binary one-hot target for a
+  single output. For loss-only evaluation, supply targets in the format
+  expected by the objective. Ties favor the lower index. Multiclass
+  precision, recall and F1 are macro averages over classes present in targets
+  or predictions, with undefined ratios set to zero. A single output uses
+  positive-class scores and a threshold of 0 for logits or 0.5 for activated
+  outputs. Override it with `binary_threshold`.
+- `Metrics::Regression` selects MSE, RMSE, MAE and R². Errors are averaged
+  across all coordinates. R² averages per-output scores, assigning constant
+  targets 1 for perfect prediction and 0 otherwise.
+- Report values are available via `get` for scalar metrics, `confusion_matrix`
+  for counts and `predictions` for optional outputs in input order.
+  `print("Test")` and stream insertion summarize the scalar results.
+
+Use a prediction callable for other model types or to convert normalized
+outputs back to the original units, as in the [power plant example](examples/power_plant.cpp).
+Rows can have arbitrary inputs and must expose stable `Values` targets.
+
+```cpp
+auto bias = make_mean_metric("bias", [](const Values& prediction, const Values& target) {
+    return prediction.at(0) - target.at(0);
+});
+auto predict = [&](const auto& input) { return my_model.predict(input); };
+auto scores = evaluate(predict, rows, {Metrics::MAE, bias});
+```
+
+A predictor returns a `Values` vector. To supply a loss, use
+`evaluate(predict, rows, evaluation, sample_loss)`. Parallel prediction
+requires thread-safe callbacks. Metric updates and loss reduction follow
+row order on the caller thread. For a stateful metric, implement
+`Metric::update` and `Metric::result`, then pass a factory returning a fresh
+`std::unique_ptr<Metric>` to `make_custom_metric(name, factory)`.
+
 ## Named parameters
 
 ```cpp

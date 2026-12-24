@@ -24,6 +24,7 @@ set(NABLANET_CORE_SOURCES
     src/common.cpp
     src/datasets.cpp
     src/equations.cpp
+    src/evaluation.cpp
     src/noise.cpp
     src/execution.cpp
     src/gradient_transforms.cpp
@@ -113,6 +114,7 @@ if(BUILD_TESTING)
     add_nablanet_test(nablanet_test_gradient_transforms tests/test_gradient_transforms.cpp Optimizers)
     add_nablanet_test(nablanet_test_optimizer_pipeline tests/test_optimizer_pipeline.cpp Optimizers)
     add_nablanet_test(nablanet_test_training_observer tests/test_training_observer.cpp Training)
+    add_nablanet_test(nablanet_test_evaluation tests/test_evaluation.cpp Evaluation)
     add_nablanet_test(nablanet_test_cadamw tests/test_cadamw.cpp Optimizers)
     add_nablanet_test(nablanet_test_proximal tests/test_proximal.cpp Regularization)
     add_nablanet_test(nablanet_test_regularization tests/test_regularization.cpp Regularization)

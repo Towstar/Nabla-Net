@@ -6,6 +6,12 @@ breaking changes.
 
 ## Unreleased
 
+- Added evaluation reports for classification, regression and custom metrics.
+  Evaluation supports held-out data, independent prediction functions and
+  optional ordered predictions and confusion matrices.
+- Added training callbacks and epoch observers with sample-weighted loss,
+  per-group optimizer settings and configurable logging intervals and formats.
+  Rebuild the library and applications together after updating.
 - Bundled the UCI Combined Cycle Power Plant and Letter Recognition tables
   with CC BY 4.0 credits, offline CMake resources and a verification script.
   Added six generated equation benchmarks with clean references, analytical

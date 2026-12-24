@@ -6,6 +6,7 @@
 // source-private implementation details.
 #include "datasets.hpp"
 #include "equations.hpp"
+#include "evaluation.hpp"
 #include "execution.hpp"
 #include "gradient_transforms.hpp"
 #include "groups.hpp"

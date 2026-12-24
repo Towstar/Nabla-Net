@@ -598,6 +598,26 @@ enum class TrainingStopReason {
 };
 
 class TrainingObserver;
+struct TrainingReport;
+
+/// Epochs are numbered from one. The last batch can have fewer samples.
+struct EpochInfo {
+    std::size_t epoch{};
+    std::optional<std::size_t> max_epochs{};
+    std::size_t sample_count{};
+    std::size_t steps_per_epoch{};
+};
+
+/// Only complete passes produce a report. Loss is the sample-weighted mean
+/// of accepted post-update batch losses, including any regularization.
+struct EpochReport {
+    std::size_t epoch{};
+    std::optional<std::size_t> max_epochs{};
+    std::size_t sample_count{};
+    std::size_t steps{};
+    double average_loss{};
+    OptimizerProperties optimizer_properties{};
+};
 
 /// <summary>
 /// <para>BatchMode : FullBatch, MiniBatch, or Stochastic</para>
@@ -631,6 +651,15 @@ struct TrainingConfig {
     GradientClipping gradient_clipping{};
     // Optional, borrowed for the synchronous duration of train(). See train.hpp.
     TrainingObserver* observer{};
+    // One switch gates both the borrowed observer and all six direct hooks.
+    bool observer_enabled{true};
+    // Optional callbacks run after the corresponding observer method.
+    std::function<void()> on_training_begin{};
+    std::function<void(const EpochInfo&)> on_epoch_begin{};
+    std::function<void(const OptimizerProperties&)> on_step_begin{};
+    std::function<void(const TrainingStepResult&)> on_step_end{};
+    std::function<void(const EpochReport&)> on_epoch_end{};
+    std::function<void(const TrainingReport&)> on_training_end{};
 };
 
 /// <summary>

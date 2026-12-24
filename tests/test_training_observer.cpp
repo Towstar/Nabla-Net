@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -101,6 +102,156 @@ void test_stops() {
           "Line-search trials generated extra events");
 }
 
+void test_epoch_events_and_callbacks() {
+    struct EpochTrace final : TrainingObserver {
+        std::string events;
+        void on_epoch_begin(const EpochInfo& info) override {
+            check(info.sample_count == 3 && info.steps_per_epoch == 2 &&
+                  info.max_epochs == 2, "Wrong epoch parameters");
+            events += "B";
+        }
+        void on_epoch_end(const EpochReport& report) override {
+            check(report.steps == 2 && report.sample_count == 3, "Wrong epoch size");
+            events += "E";
+        }
+        void on_step_end(const TrainingStepResult&) override { events += "S"; }
+    } trace;
+
+    TrainingConfig config{.batch_mode = BatchMode::MiniBatch, .batch_size = 2, .max_epochs = 2};
+    check(config.observer_enabled, "Observers should start enabled");
+    config.observer = &trace;
+    config.record_history = false;
+    std::vector<double> losses;
+    std::vector<EpochReport> epochs;
+    config.on_training_begin = [&] { trace.events += "t"; };
+    config.on_epoch_begin = [&](const EpochInfo& e) {
+        trace.events += "b";
+        check(e.epoch == epochs.size() + 1, "Epoch index");
+    };
+    config.on_step_begin = [&](const OptimizerProperties& p) {
+        check(p.completed_steps == losses.size(), "Wrong pre-update state");
+        trace.events += "a";
+    };
+    config.on_step_end = [&](const TrainingStepResult& s) {
+        trace.events += "s";
+        losses.push_back(s.new_loss);
+    };
+    config.on_epoch_end = [&](const EpochReport& e) {
+        trace.events += "e";
+        epochs.push_back(e);
+    };
+    config.on_training_end = [&](const TrainingReport& r) {
+        check(r.epochs_completed == epochs.size(), "Completed epochs");
+        trace.events += "f";
+    };
+    auto network = linear();
+    const auto result = train(network, data, make_sgd(), config, mse);
+    check(trace.events == "tBbaSsaSsEeBbaSsaSsEef", "Virtual and direct callback order");
+    check(epochs.size() == 2 && losses.size() == 4 && result.losses.empty(), "History dependency");
+    for (std::size_t i = 0; i < epochs.size(); ++i) {
+        const auto& e = epochs[i];
+        const double expected = (2 * losses[2*i] + losses[2*i+1]) / 3;
+        check(e.epoch == i + 1 && e.optimizer_properties.completed_steps == 2*(i+1) &&
+              std::abs(expected - e.average_loss) < 1e-12, "Tail-weighted epoch loss or state");
+    }
+
+    trace.events.clear();
+    config.observer_enabled = false;
+    auto quiet = linear();
+    const auto same = train(quiet, data, make_sgd(), config, mse);
+    check(trace.events.empty() && same.steps == result.steps &&
+          same.final_loss == result.final_loss && quiet.layers[0].weights == network.layers[0].weights &&
+          quiet.layers[0].biases == network.layers[0].biases, "Disabling observers changed training");
+}
+
+void test_epoch_boundaries() {
+    auto network = linear();
+    TrainingConfig config{.batch_mode = BatchMode::Stochastic, .max_iterations = 4, .max_epochs = 3};
+    std::size_t begins = 0, ends = 0, steps = 0;
+    config.on_epoch_begin = [&](const EpochInfo&) { ++begins; };
+    config.on_epoch_end = [&](const EpochReport&) { ++ends; };
+    config.on_step_end = [&](const TrainingStepResult&) { ++steps; };
+    auto run = train(network, data, make_adam(), config, mse);
+    check(begins == 2 && ends == 1 && steps == 4 && run.epochs_completed == ends, "Partial epoch reported");
+
+    network = linear();
+    const Dataset solved{{{1}, {0}}};
+    config.batch_mode = BatchMode::FullBatch;
+    config.gradient_tolerance = 0;
+    train(network, solved, make_sgd(), config, mse);
+    check(begins == 3 && ends == 1 && steps == 4, "Initial convergence emitted an update");
+    config.gradient_tolerance.reset();
+    train(network, solved, make_lbfgs(), config, mse);
+    check(begins == 4 && ends == 1 && steps == 5, "Rejected step completed an epoch");
+
+    struct OnlyEpochs final : TrainingObserver {
+        void on_epoch_begin(const EpochInfo&) override { throw std::runtime_error("Epoch in minimize"); }
+        void on_epoch_end(const EpochReport&) override { throw std::runtime_error("Epoch in minimize"); }
+    } observer;
+    Values x{1};
+    minimize(x, {[](const Values& v) { return v[0]*v[0]; },
+                 [](const Values& v) { return Values{2*v[0]}; }},
+             make_sgd(), {.max_iterations = 2, .observer = &observer});
+
+    config.on_epoch_begin = [](const EpochInfo&) { throw std::domain_error("Stop"); };
+    try {
+        train(network, data, make_sgd(), config, mse);
+        throw std::runtime_error("Swallowed begin exception");
+    } catch (const std::domain_error&) {}
+    check(steps == 5, "Step after throwing callback");
+}
+
+void test_epoch_logger() {
+    std::ostringstream out;
+    try {
+        epoch_logger(out, 0);
+        throw std::runtime_error("Accepted zero interval");
+    } catch (const std::invalid_argument&) {}
+    auto model = linear();
+    auto problem = make_problem(model, data, mse);
+    problem.add_group("weights", ParameterKind::Weights).learning_rate = 0.02;
+    TrainingConfig config{.max_epochs = 3};
+    config.on_epoch_end = epoch_logger(out, 2);
+    train(problem, make_adamw(), config);
+    const auto log = out.str();
+    check(log.find("Epoch 1/") == std::string::npos && log.find("Epoch 2/3") != std::string::npos &&
+          log.find("Epoch 3/3") != std::string::npos && log.find("weights lr=0.02") != std::string::npos &&
+          log.find("default lr=") != std::string::npos, "Missing grouped or final epoch log");
+}
+
+void test_custom_epoch_logger() {
+    std::ostringstream out;
+    TrainingConfig config{.batch_mode = BatchMode::MiniBatch, .batch_size = 2, .max_epochs = 5};
+    {
+        EpochFormatter format = [](std::ostream& stream, const EpochReport& epoch) {
+            stream << epoch.epoch << ',' << epoch.optimizer_properties.completed_steps << '|';
+        };
+        config.on_epoch_end = epoch_logger(format, out, 2);
+    }
+    auto model = linear();
+    train(model, data, make_sgd(), config, mse);
+    check(out.str() == "2,4|4,8|5,10|", "Custom formatting, interval or final epoch");
+
+    config.observer_enabled = false;
+    train(model, data, make_sgd(), config, mse);
+    check(out.str() == "2,4|4,8|5,10|", "Disabled formatter ran");
+
+    auto format = [](std::ostream& stream, const EpochReport& epoch) {
+        stream << epoch.average_loss << '\n';
+    };
+    auto log = epoch_logger(format, out);
+    log(EpochReport{.epoch = 1, .average_loss = 0.25});
+    check(out.str() == "2,4|4,8|5,10|0.25\n", "Custom logger default interval");
+    try {
+        epoch_logger(format, out, 0);
+        throw std::runtime_error("Accepted zero interval with custom formatter");
+    } catch (const std::invalid_argument&) {}
+    try {
+        epoch_logger(EpochFormatter{}, out);
+        throw std::runtime_error("Accepted empty formatter");
+    } catch (const std::invalid_argument&) {}
+}
+
 void test_proximal_loss() {
     auto network = linear();
     network.layers[0].weights[0] = 1;
@@ -161,6 +312,10 @@ int main() {
     try {
         test_observer_without_history();
         test_stops();
+        test_epoch_events_and_callbacks();
+        test_epoch_boundaries();
+        test_epoch_logger();
+        test_custom_epoch_logger();
         test_proximal_loss();
         test_exceptions();
     } catch (const std::exception& error) {
